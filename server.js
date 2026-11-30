@@ -1,4 +1,4 @@
-// 変更日時：2026年11月30日 13時12分
+// 変更日時：2026年11月30日 14時47分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -9,8 +9,8 @@ function __requireModule(name) { return __internalModules[name]; }
 
 // ==================== [Module: ./modules/stateStore.js] ====================
 __internalModules['./modules/stateStore'] = (function(module, exports) {
-// 変更日時：2026年11月27日 09時52分
-// [サーバーモジュール] セッション・オフラインキュー・FCMトークン・レート制限・暗号化永続化ストア
+// 変更日時：2026年11月30日 14時25分
+// [サーバーモジュール] セッション・オフラインキュー・FCMトークン・レート制限・非同期デバウンス暗号化ストア
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -29,10 +29,10 @@ function isValidUidFormat(uid)
 
 // 許可されたGoogleアカウントのSHA-256ハッシュリスト (小文字Hex)
 const ALLOWED_EMAIL_HASHES = new Set([
-    '6838c7018bdd3e8d610196e5eeead1841bbba1f577d1a241aca19a0517edd5ac', // account 1
-    '64ade2628e31414cfd703856b95d20762039f9eb7a252bd4f82ad30654f827c0', // account 2
-    'cc62be47a00bd185613ae382f18ff5e162a525d01a36b72032e1efa086000597', // account 3
-    '410e4631c35534c6c02708636b43e7b9313c262d866d01815632996faab9cccb'  // account 4
+    '6838c7018bdd3e8d610196e5eeead1841bbba1f577d1a241aca19a0517edd5ac',
+    '64ade2628e31414cfd703856b95d20762039f9eb7a252bd4f82ad30654f827c0',
+    'cc62be47a00bd185613ae382f18ff5e162a525d01a36b72032e1efa086000597',
+    '410e4631c35534c6c02708636b43e7b9313c262d866d01815632996faab9cccb'
 ]);
 
 // KareXカレンダー・位置共有の許可アカウントハッシュ (SEC-14)
@@ -41,7 +41,7 @@ const KAREX_ALLOWED_EMAIL_HASHES = new Set([
     'cc62be47a00bd185613ae382f18ff5e162a525d01a36b72032e1efa086000597'
 ]);
 
-// 相互承認ルーティングマップ (SEC-03是正: 平文メール直書きを撤廃し環境変数 APPROVAL_ROUTING_JSON のみ使用)
+// 相互承認ルーティングマップ (環境変数 APPROVAL_ROUTING_JSON から読込)
 function loadApprovalRouting()
 {
     const rawEnv = (process.env.APPROVAL_ROUTING_JSON || '').trim();
@@ -53,10 +53,7 @@ function loadApprovalRouting()
     try
     {
         const parsed = JSON.parse(rawEnv);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-        {
-            return {};
-        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return {}; }
         const normalized = {};
         for (const [k, v] of Object.entries(parsed))
         {
@@ -79,10 +76,8 @@ const APPROVAL_ROUTING = loadApprovalRouting();
 function resolveKarexPairMapping(emailHash)
 {
     const cleanHash = (emailHash || '').trim().toLowerCase();
-    if (!KAREX_ALLOWED_EMAIL_HASHES.has(cleanHash))
-    {
-        return null;
-    }
+    if (!KAREX_ALLOWED_EMAIL_HASHES.has(cleanHash)) { return null; }
+
     const rawEnv = (process.env.KAREX_PAIR_CONFIG_JSON || '').trim();
     if (rawEnv)
     {
@@ -108,6 +103,7 @@ function resolveKarexPairMapping(emailHash)
             console.warn('[KareX Config] KAREX_PAIR_CONFIG_JSON パース失敗:', e.message);
         }
     }
+
     const defaultRoom = (process.env.KAREX_DEFAULT_ROOM_ID || '3A1BE5E3D48B').trim();
     if (cleanHash === '6838c7018bdd3e8d610196e5eeead1841bbba1f577d1a241aca19a0517edd5ac')
     {
@@ -120,10 +116,10 @@ function resolveKarexPairMapping(emailHash)
     return null;
 }
 
-// 3日間 (72時間) スライディング有効期限定数
 const SESSION_DURATION_MS = 3 * 24 * 60 * 60 * 1000;
+const MAX_ABSOLUTE_SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 
-// 永続化ファイルパス (SEC-02: DATA_DIR配下へ統一し、旧パスは読込時のみフォールバック)
+// 永続化ファイルパス
 const SECRET_KEY_FILE = path.join(DATA_DIR, 'hmac_secret.key');
 const REVOKED_TOKENS_FILE = path.join(DATA_DIR, 'revoked_tokens.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
@@ -134,6 +130,7 @@ const LEGACY_FCM_TOKENS_FILE = path.join(SERVER_DIR, 'fcm_tokens.json');
 const OFFLINE_READS_FILE = path.join(DATA_DIR, 'offline_reads.json');
 const LEGACY_OFFLINE_READS_FILE = path.join(SERVER_DIR, 'offline_reads.json');
 const ATTACHMENT_ACLS_FILE = path.join(DATA_DIR, 'attachment_acls.json');
+const PROFILES_FILE = path.join(DATA_DIR, 'profiles.json');
 const PHONE_STORE_FILE = path.join(DATA_DIR, 'phone_store.json');
 const VAULT_SECRETS_FILE = path.join(DATA_DIR, 'vault_secrets.json');
 const VAULT_STORE_FILE = path.join(DATA_DIR, 'vault_store.json');
@@ -142,10 +139,6 @@ const CHAT_CHUNKS_FILE = path.join(DATA_DIR, 'chat_chunks_store.json');
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
-// 永続的クラスタシークレット (Render等の揮発性コンテナでも再起動・更新ごとにセッション鍵が無効化しないよう永続保証)
-// CLUSTER_STABLE_HMAC_SECRET ハードコード廃止 (VULN-119是正)
-
-// VULN-61 & VULN-79是正: 環境変数優先、ファイル保持、クラスタ永続キーによる多重セッション永続化
 function loadOrCreateServerHmacSecret()
 {
     const envSecret = (process.env.SESSION_HMAC_SECRET || '').trim();
@@ -154,18 +147,13 @@ function loadOrCreateServerHmacSecret()
         console.log('[Security] 環境変数 SESSION_HMAC_SECRET からHMACキーを設定しました');
         return envSecret;
     }
-
     if (process.env.RENDER)
     {
         console.warn('[Security Warning] 本番Render環境で SESSION_HMAC_SECRET が未設定です。揮発時リセットを防ぐため環境変数を設定してください');
     }
-
     try
     {
-        if (!fs.existsSync(DATA_DIR))
-        {
-            fs.mkdirSync(DATA_DIR, { recursive: true });
-        }
+        if (!fs.existsSync(DATA_DIR)) { fs.mkdirSync(DATA_DIR, { recursive: true }); }
         if (fs.existsSync(SECRET_KEY_FILE))
         {
             const savedKey = fs.readFileSync(SECRET_KEY_FILE, 'utf8').trim();
@@ -175,7 +163,6 @@ function loadOrCreateServerHmacSecret()
                 return savedKey;
             }
         }
-
         const generatedKey = crypto.randomBytes(32).toString('hex');
         fs.writeFileSync(SECRET_KEY_FILE, generatedKey, { mode: 0o600 });
         console.log('[Security] 新規ランダムHMAC署名キーを生成・保存しました');
@@ -188,7 +175,6 @@ function loadOrCreateServerHmacSecret()
     }
 }
 
-// NEW-06是正: セッション署名鍵と状態暗号化鍵の独立設定(STATE_ENC_SECRET)および無瞬断互換移行対応
 const SERVER_HMAC_SECRET = loadOrCreateServerHmacSecret();
 const DERIVED_LEGACY_STATE_KEY = crypto.createHash('sha256').update(`STATE_AES_GCM:${SERVER_HMAC_SECRET}`).digest();
 const EXPLICIT_STATE_SECRET = (process.env.STATE_ENC_SECRET || '').trim();
@@ -200,7 +186,6 @@ const STATE_ENC_KEY = (EXPLICIT_STATE_SECRET && EXPLICIT_STATE_SECRET.length >= 
     ? crypto.createHash('sha256').update(`STATE_ENC_V2:${EXPLICIT_STATE_SECRET}`).digest()
     : DERIVED_LEGACY_STATE_KEY;
 
-// AUD-04 Phase3準備: 無停止ローテーション用の旧HMACキー(任意環境変数 SESSION_HMAC_SECRET_PREV)
 const PREV_HMAC_SECRET = (() =>
 {
     const prev = (process.env.SESSION_HMAC_SECRET_PREV || '').trim();
@@ -211,6 +196,7 @@ const PREV_HMAC_SECRET = (() =>
     }
     return '';
 })();
+
 const FALLBACK_STATE_ENC_KEYS = [];
 if (EXPLICIT_STATE_SECRET && EXPLICIT_STATE_SECRET.length >= 16)
 {
@@ -220,7 +206,6 @@ if (PREV_HMAC_SECRET)
 {
     FALLBACK_STATE_ENC_KEYS.push(crypto.createHash('sha256').update(`STATE_AES_GCM:${PREV_HMAC_SECRET}`).digest());
 }
-const PREV_STATE_ENC_KEY = FALLBACK_STATE_ENC_KEYS.length > 0 ? FALLBACK_STATE_ENC_KEYS[0] : null;
 
 // 各種インメモリストア
 const fcmTokenStore = new Map();
@@ -228,8 +213,27 @@ const ipConnectionTracker = new Map();
 const otpStore = new Map();
 const activeSessions = new Map();
 const revokedTokens = new Map();
-const refreshedTokens = new Map(); // Grace Period中の/refresh無限増殖防止 (AUD-08)
+const refreshedTokens = new Map();
+const seenAuthNonces = new Set();
+const seenCallInviteNonces = new Set();
+const emailOtpCooldownTracker = new Map();
+const chatSendRateLimitMap = new Map();
+const offlineMessageQueue = new Map();
+const offlineReadQueue = new Map();
+const attachmentAclStore = new Map();
+const profileStore = new Map();
+const vaultSecretsStore = new Map();
+const vaultDataStore = new Map();
+const chatChunkFallbackStore = new Map();
+const phoneStore = new Map();
+const recentChatPacketIds = new Map();
+const rooms = new Map();
+const users = new Map();
+const wsIpConnectionCount = new Map();
+
 const logoutHooks = [];
+let remoteLoadPromise = null;
+let remoteLoadDone = false;
 
 function registerLogoutHook(fn)
 {
@@ -243,464 +247,21 @@ function runLogoutHooks(sessionInfo)
         try { Promise.resolve(fn(sessionInfo)).catch(() => {}); } catch (e) {}
     }
 }
-// NEW-11是正: 認証Nonceと通話招待Nonceを独立キャッシュへ分離
-const seenAuthNonces = new Set();
-const seenCallInviteNonces = new Set();
-const emailOtpCooldownTracker = new Map();
-const chatSendRateLimitMap = new Map(); // fromUserId -> { count, resetAt } (HTTP/WS共通)
-const offlineMessageQueue = new Map();
-const offlineReadQueue = new Map();
-const attachmentAclStore = new Map();
-const profileStore = new Map();
-const PROFILES_FILE = path.join(DATA_DIR, 'profiles.json');
 
-function saveProfiles()
+function maskEmail(addr)
 {
-    try
-    {
-        const obj = {};
-        for (const [uid, prof] of profileStore.entries())
-        {
-            obj[uid] = prof;
-        }
-        writeEncryptedJsonFile(PROFILES_FILE, obj);
-    }
-    catch (e)
-    {
-        console.error('[Profile Store Error] 保存失敗:', e);
-    }
+    if (!addr || !addr.includes('@')) { return addr || ''; }
+    const parts = addr.split('@');
+    const name = parts[0];
+    const visible = name.length > 3 ? name.slice(0, 3) : name.slice(0, 1);
+    return `${visible}***@${parts[1]}`;
 }
 
-function loadProfiles()
+function sha256(text)
 {
-    try
-    {
-        const obj = readEncryptedJsonFile(PROFILES_FILE);
-        if (obj && typeof obj === 'object')
-        {
-            for (const [uid, prof] of Object.entries(obj))
-            {
-                profileStore.set(uid, prof);
-            }
-            console.log(`[Profile Store] ${profileStore.size} 件のプロフィールを復元`);
-        }
-    }
-    catch (e)
-    {
-        console.error('[Profile Store Error] 復元失敗:', e);
-    }
-}
-const vaultSecretsStore = new Map();
-const vaultDataStore = new Map();
-// Supabase未接続(ローカル開発)時のみ利用するチャットチャンク一時ストア (本番時はRenderメモリ温存のためSupabase直接保存)
-const chatChunkFallbackStore = new Map();
-// ユーザー電話番号管理ストア (Googleアカウント/email -> 電話番号・端末公開鍵・認証状態)
-const phoneStore = new Map();
-let remoteLoadPromise = null;
-let remoteLoadDone = false;
-
-// サーバー側Supabaseサービスロール利用可否判定
-function isSupabaseServiceReady()
-{
-    return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
+    return crypto.createHash('sha256').update(String(text || '').toLowerCase().trim()).digest('hex');
 }
 
-// Supabase永続テーブルへの暗号化レコード保存 (サービスロール限定)
-async function supabaseServiceUpsert(recordId, tagNickname, payloadStr)
-{
-    if (!isSupabaseServiceReady() || !recordId || !payloadStr) { return false; }
-    try
-    {
-        const resp = await fetch(`${SUPABASE_URL}/rest/v1/users`, {
-            method: 'POST',
-            headers: {
-                'apikey': SUPABASE_SERVICE_ROLE_KEY,
-                'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-                'Content-Type': 'application/json',
-                'Prefer': 'resolution=merge-duplicates'
-            },
-            body: JSON.stringify({ id: recordId, nickname: tagNickname, photoUrl: payloadStr })
-        });
-        if (!resp.ok)
-        {
-            console.warn(`[Supabase Mirror] HTTP保存失敗 ${resp.status} (${recordId})`);
-        }
-        return resp.ok;
-    }
-    catch (e)
-    {
-        console.warn(`[Supabase Mirror] 保存スキップ (${recordId}):`, e.message);
-        return false;
-    }
-}
-
-// Supabase永続テーブルからのレコード取得 (AUD-07是正: 通信失敗と未登録を厳密分離)
-async function supabaseServiceSelectWithStatus(recordId)
-{
-    if (!isSupabaseServiceReady() || !recordId) { return { ok: false, value: null }; }
-    try
-    {
-        const url = `${SUPABASE_URL}/rest/v1/users?id=eq.${encodeURIComponent(recordId)}&select=photoUrl`;
-        const resp = await fetch(url, {
-            method: 'GET',
-            headers: {
-                'apikey': SUPABASE_SERVICE_ROLE_KEY,
-                'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
-            },
-            signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
-        });
-        if (!resp.ok)
-        {
-            console.warn(`[Supabase Mirror] 取得HTTPエラー ${resp.status} (${recordId})`);
-            return { ok: false, value: null };
-        }
-        const arr = await resp.json();
-        if (!Array.isArray(arr) || arr.length === 0) { return { ok: true, value: null }; }
-        const val = arr[0] && typeof arr[0].photoUrl === 'string' ? arr[0].photoUrl : '';
-        return { ok: true, value: val || null };
-    }
-    catch (e)
-    {
-        console.warn(`[Supabase Mirror] 取得スキップ (${recordId}):`, e.message);
-        return { ok: false, value: null };
-    }
-}
-
-// 後方互換ラッパー
-async function supabaseServiceSelect(recordId)
-{
-    const res = await supabaseServiceSelectWithStatus(recordId);
-    return res.value;
-}
-
-// Supabase永続テーブルからのレコード消去/空化 (サービスロール限定)
-async function supabaseServiceScrub(recordId, safePlaceholder = '')
-{
-    if (!isSupabaseServiceReady() || !recordId) { return false; }
-    try
-    {
-        if (!safePlaceholder)
-        {
-            const delUrl = `${SUPABASE_URL}/rest/v1/users?id=eq.${encodeURIComponent(recordId)}`;
-            const resp = await fetch(delUrl, {
-                method: 'DELETE',
-                headers: {
-                    'apikey': SUPABASE_SERVICE_ROLE_KEY,
-                    'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
-                }
-            });
-            return resp.ok;
-        }
-        return await supabaseServiceUpsert(recordId, 'migrated_v4', safePlaceholder);
-    }
-    catch (e)
-    {
-        console.warn(`[Supabase Mirror] 消去スキップ (${recordId}):`, e.message);
-        return false;
-    }
-}
-
-function mapToPlainObject(map)
-{
-    const obj = {};
-    for (const [k, v] of map.entries())
-    {
-        obj[k] = v;
-    }
-    return obj;
-}
-
-function savePhoneStore()
-{
-    try
-    {
-        const obj = mapToPlainObject(phoneStore);
-        writeEncryptedJsonFile(PHONE_STORE_FILE, obj);
-        // AUD-07是正: 起動直後のSupabase復元未完了状態での空上書き破壊を完全阻止
-        if (isSupabaseServiceReady() && remoteLoadDone)
-        {
-            const encPayload = encryptStatePayload(obj);
-            if (encPayload)
-            {
-                supabaseServiceUpsert('cp_srv_phone_store_v1', 'srv_phone', encPayload);
-            }
-        }
-    }
-    catch (e)
-    {
-        console.error('[Phone Store Error] 保存失敗:', e);
-    }
-}
-
-function loadPhoneStore()
-{
-    try
-    {
-        const obj = readEncryptedJsonFile(PHONE_STORE_FILE);
-        if (obj)
-        {
-            for (const [email, rec] of Object.entries(obj))
-            {
-                phoneStore.set(email, rec);
-            }
-            console.log(`[Phone Store] ${phoneStore.size} 件の電話番号登録情報を復元`);
-        }
-    }
-    catch (e)
-    {
-        console.error('[Phone Store Error] 復元失敗:', e);
-    }
-}
-
-function saveVaultSecrets()
-{
-    try
-    {
-        const obj = mapToPlainObject(vaultSecretsStore);
-        writeEncryptedJsonFile(VAULT_SECRETS_FILE, obj);
-        // AUD-07是正: 起動直後のSupabase復元未完了状態での全Vault鍵上書き破壊を完全阻止
-        if (isSupabaseServiceReady() && remoteLoadDone)
-        {
-            const encPayload = encryptStatePayload(obj);
-            if (encPayload)
-            {
-                supabaseServiceUpsert('cp_srv_vault_secrets_v1', 'srv_vsec', encPayload);
-            }
-        }
-    }
-    catch (e)
-    {
-        console.error('[Vault Secrets Error] 保存失敗:', e.message);
-    }
-}
-
-function loadVaultSecrets()
-{
-    try
-    {
-        const obj = readEncryptedJsonFile(VAULT_SECRETS_FILE);
-        if (!obj) { return; }
-        for (const [k, v] of Object.entries(obj))
-        {
-            vaultSecretsStore.set(k, v);
-        }
-        console.log(`[Vault Secrets] ${vaultSecretsStore.size} 件のアカウントラップシークレットを復元`);
-    }
-    catch (e)
-    {
-        console.error('[Vault Secrets Error] 復元失敗:', e.message);
-    }
-}
-
-function saveVaultDataStore()
-{
-    try
-    {
-        const obj = mapToPlainObject(vaultDataStore);
-        writeEncryptedJsonFile(VAULT_STORE_FILE, obj);
-    }
-    catch (e)
-    {
-        console.error('[Vault Data Error] 保存失敗:', e.message);
-    }
-}
-
-function loadVaultDataStore()
-{
-    try
-    {
-        const obj = readEncryptedJsonFile(VAULT_STORE_FILE);
-        if (!obj) { return; }
-        for (const [k, v] of Object.entries(obj))
-        {
-            vaultDataStore.set(k, v);
-        }
-    }
-    catch (e)
-    {
-        console.error('[Vault Data Error] 復元失敗:', e.message);
-    }
-}
-
-function saveChatChunkFallbackStore()
-{
-    if (chatChunkFallbackStore.size === 0) { return; }
-    try
-    {
-        writeEncryptedJsonFile(CHAT_CHUNKS_FILE, mapToPlainObject(chatChunkFallbackStore));
-    }
-    catch (e)
-    {
-        console.error('[Chat Chunks Fallback Error] 保存失敗:', e.message);
-    }
-}
-
-function loadChatChunkFallbackStore()
-{
-    if (isSupabaseServiceReady()) { return; }
-    try
-    {
-        const obj = readEncryptedJsonFile(CHAT_CHUNKS_FILE);
-        if (!obj) { return; }
-        for (const [k, v] of Object.entries(obj))
-        {
-            chatChunkFallbackStore.set(k, v);
-        }
-    }
-    catch (e)
-    {
-        console.error('[Chat Chunks Fallback Error] 復元失敗:', e.message);
-    }
-}
-
-// Render起動直後・揮発後のSupabase永続ストア復元 (AUD-07/08是正: 通信失敗時は完了固定せず再試行可能に維持)
-async function ensureRemoteStoresLoaded()
-{
-    if (remoteLoadDone || !isSupabaseServiceReady()) { return true; }
-    if (remoteLoadPromise) { return await remoteLoadPromise; }
-
-    remoteLoadPromise = (async () =>
-    {
-        let allSucceeded = false;
-        try
-        {
-            const phoneRes = await supabaseServiceSelectWithStatus('cp_srv_phone_store_v1');
-            const secretsRes = await supabaseServiceSelectWithStatus('cp_srv_vault_secrets_v1');
-            const revokedRes = await supabaseServiceSelectWithStatus('cp_srv_revoked_tokens_v1');
-
-            if (!phoneRes.ok || !secretsRes.ok || !revokedRes.ok)
-            {
-                console.warn('[Remote Store Sync] Supabase一時障害により復元未完了（空上書き防止のため次回再試行します）');
-                return false;
-            }
-
-            let needsPhoneResave = false;
-            if (phoneRes.value)
-            {
-                const decPhoneInfo = decryptStatePayloadDetailed(phoneRes.value);
-                if (decPhoneInfo.data && typeof decPhoneInfo.data === 'object')
-                {
-                    let restoredCount = 0;
-                    for (const [email, rec] of Object.entries(decPhoneInfo.data))
-                    {
-                        if (!phoneStore.has(email) && rec)
-                        {
-                            phoneStore.set(email, rec);
-                            restoredCount++;
-                        }
-                    }
-                    if (restoredCount > 0)
-                    {
-                        writeEncryptedJsonFile(PHONE_STORE_FILE, mapToPlainObject(phoneStore));
-                        console.log(`[Remote Store Sync] Supabaseから ${restoredCount} 件の端末登録を復元しました`);
-                    }
-                    if (decPhoneInfo.usedPrevKey) { needsPhoneResave = true; }
-                }
-            }
-
-            let needsSecretsResave = false;
-            if (secretsRes.value)
-            {
-                const decSecretsInfo = decryptStatePayloadDetailed(secretsRes.value);
-                if (decSecretsInfo.data && typeof decSecretsInfo.data === 'object')
-                {
-                    let secCount = 0;
-                    for (const [k, v] of Object.entries(decSecretsInfo.data))
-                    {
-                        if (!vaultSecretsStore.has(k) && v)
-                        {
-                            vaultSecretsStore.set(k, v);
-                            secCount++;
-                        }
-                    }
-                    if (secCount > 0)
-                    {
-                        writeEncryptedJsonFile(VAULT_SECRETS_FILE, mapToPlainObject(vaultSecretsStore));
-                        console.log(`[Remote Store Sync] Supabaseから ${secCount} 件のVaultシークレットを復元しました`);
-                    }
-                    if (decSecretsInfo.usedPrevKey) { needsSecretsResave = true; }
-                }
-            }
-
-            let needsRevokedResave = false;
-            if (revokedRes.value)
-            {
-                const decRevInfo = decryptStatePayloadDetailed(revokedRes.value);
-                if (decRevInfo.data && typeof decRevInfo.data === 'object')
-                {
-                    const now = Date.now();
-                    let revCount = 0;
-                    for (const [k, exp] of Object.entries(decRevInfo.data))
-                    {
-                        if (Number(exp) > now && !revokedTokens.has(k))
-                        {
-                            revokedTokens.set(k, Number(exp));
-                            revCount++;
-                        }
-                    }
-                    if (revCount > 0)
-                    {
-                        console.log(`[Remote Store Sync] Supabaseから ${revCount} 件の失効トークンを復元しました`);
-                    }
-                    if (decRevInfo.usedPrevKey) { needsRevokedResave = true; }
-                }
-            }
-
-            allSucceeded = true;
-            remoteLoadDone = true;
-
-            // デュアルキー移行時に旧鍵で復号したレコードを新鍵で自動再暗号化
-            if (needsPhoneResave) { savePhoneStore(); }
-            if (needsSecretsResave) { saveVaultSecrets(); }
-            if (needsRevokedResave) { saveRevokedTokens(); }
-            return true;
-        }
-        catch (e)
-        {
-            console.warn('[Remote Store Sync] 復元警告:', e.message);
-            return false;
-        }
-        finally
-        {
-            if (allSucceeded) { remoteLoadDone = true; }
-            remoteLoadPromise = null;
-        }
-    })();
-
-    return await remoteLoadPromise;
-}
-
-// アカウント固有のランダム32B Vault暗号化シークレット取得または新規発行
-async function getOrCreateVaultSecretB64(email)
-{
-    const loaded = await ensureRemoteStoresLoaded();
-    const emailHash = sha256(email);
-    const existing = vaultSecretsStore.get(emailHash);
-    if (existing && typeof existing.secretB64 === 'string' && existing.secretB64.length >= 32)
-    {
-        return existing.secretB64;
-    }
-    // AUD-07是正: Supabase接続中かつ復元未完了時に新規鍵を生成・上書きすると全ユーザーの過去Vaultが復号不能になるため503相当の例外送出
-    if (isSupabaseServiceReady() && !loaded)
-    {
-        throw new Error('Supabaseストア復元が一時失敗中のため新規Vault鍵発行を中断しました');
-    }
-    const newSecret = crypto.randomBytes(32).toString('base64');
-    enforceMapSizeCap(vaultSecretsStore, 5000);
-    vaultSecretsStore.set(emailHash, {
-        secretB64: newSecret,
-        createdAt: Date.now()
-    });
-    saveVaultSecrets();
-    return newSecret;
-}
-
-const recentChatPacketIds = new Map();
-const rooms = new Map();
-const users = new Map();
-const wsIpConnectionCount = new Map();
-
-// Mapの最大エントリ数上限保護 (メモリ枯渇DoS防止: No.16対策)
 function enforceMapSizeCap(map, maxEntries = 5000)
 {
     while (map.size > maxEntries)
@@ -711,7 +272,7 @@ function enforceMapSizeCap(map, maxEntries = 5000)
     }
 }
 
-// 永続化オブジェクト用AES-256-GCM暗号化・復号ヘルパー (No.16対策)
+// 永続化オブジェクト用AES-256-GCM暗号化・復号ヘルパー
 function encryptStatePayload(obj)
 {
     try
@@ -757,10 +318,7 @@ function decryptStatePayloadDetailed(rawText)
         {
             for (const fbKey of FALLBACK_STATE_ENC_KEYS)
             {
-                try
-                {
-                    return { data: decryptStatePayloadWithKey(raw, fbKey), usedPrevKey: true };
-                }
+                try { return { data: decryptStatePayloadWithKey(raw, fbKey), usedPrevKey: true }; }
                 catch (prevErr) {}
             }
             console.warn('[Encrypted Store] 復号エラー:', primaryErr.message);
@@ -778,92 +336,442 @@ function decryptStatePayloadDetailed(rawText)
     }
 }
 
-function decryptStatePayload(rawText)
-{
-    return decryptStatePayloadDetailed(rawText).data;
-}
-
-function writeEncryptedJsonFile(filePath, obj)
+function writeEncryptedJsonFileSync(filePath, obj)
 {
     try
     {
         const dir = path.dirname(filePath);
-        if (!fs.existsSync(dir))
-        {
-            fs.mkdirSync(dir, { recursive: true });
-        }
+        if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
         const payload = encryptStatePayload(obj);
-        if (!payload) { return; }
+        if (!payload) { return ''; }
         fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+        return payload;
     }
     catch (e)
     {
         console.error(`[Encrypted Store] 保存エラー (${path.basename(filePath)}):`, e.message);
+        return '';
     }
 }
 
-function readEncryptedJsonFile(filePath)
-{
-    if (!fs.existsSync(filePath)) { return null; }
-    const raw = fs.readFileSync(filePath, 'utf8');
-    return decryptStatePayload(raw);
-}
-
-// メールアドレスの伏字マスク
-function maskEmail(addr)
-{
-    if (!addr || !addr.includes('@')) { return addr || ''; }
-    const parts = addr.split('@');
-    const name = parts[0];
-    const visible = name.length > 3 ? name.slice(0, 3) : name.slice(0, 1);
-    return `${visible}***@${parts[1]}`;
-}
-
-// 文字列のSHA-256ハッシュ算出
-function sha256(text)
-{
-    return crypto.createHash('sha256').update(String(text || '').toLowerCase().trim()).digest('hex');
-}
-
-function saveRevokedTokens()
-{
-    const obj = {};
-    const now = Date.now();
-    for (const [k, exp] of revokedTokens.entries())
-    {
-        if (exp > now) { obj[k] = exp; }
-    }
-    writeEncryptedJsonFile(REVOKED_TOKENS_FILE, obj);
-    // AUD-08是正: Render揮発再起動後の失効トークン復活を防ぐためSupabaseへも暗号化ミラー保存
-    if (isSupabaseServiceReady() && remoteLoadDone)
-    {
-        const encPayload = encryptStatePayload(obj);
-        if (encPayload)
-        {
-            supabaseServiceUpsert('cp_srv_revoked_tokens_v1', 'srv_revoked', encPayload);
-        }
-    }
-}
-
-function loadRevokedTokens()
+async function writeEncryptedJsonFileAsync(filePath, obj)
 {
     try
     {
-        const obj = readEncryptedJsonFile(REVOKED_TOKENS_FILE);
-        if (!obj) { return; }
-        const now = Date.now();
-        for (const [k, exp] of Object.entries(obj))
-        {
-            if (Number(exp) > now) { revokedTokens.set(k, Number(exp)); }
-        }
+        const dir = path.dirname(filePath);
+        await fs.promises.mkdir(dir, { recursive: true });
+        const payload = encryptStatePayload(obj);
+        if (!payload) { return ''; }
+        const tmpPath = `${filePath}.tmp`;
+        await fs.promises.writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+        await fs.promises.rename(tmpPath, filePath);
+        return payload;
     }
     catch (e)
     {
-        console.error('[Revoked Token Store] 復元エラー:', e.message);
+        console.error(`[Encrypted Store Async] 保存エラー (${path.basename(filePath)}):`, e.message);
+        return '';
     }
 }
 
-// トークンからjtiクレームを安全抽出
+function readEncryptedJsonFile(filePath, legacyPath = null)
+{
+    if (fs.existsSync(filePath))
+    {
+        return decryptStatePayloadDetailed(fs.readFileSync(filePath, 'utf8')).data;
+    }
+    if (legacyPath && legacyPath !== filePath && fs.existsSync(legacyPath))
+    {
+        return decryptStatePayloadDetailed(fs.readFileSync(legacyPath, 'utf8')).data;
+    }
+    return null;
+}
+
+// Supabaseサービスロール永続化ヘルパー
+function isSupabaseServiceReady()
+{
+    return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
+}
+
+async function supabaseServiceUpsert(recordId, tagNickname, payloadStr)
+{
+    if (!isSupabaseServiceReady() || !recordId || !payloadStr) { return false; }
+    try
+    {
+        const resp = await fetch(`${SUPABASE_URL}/rest/v1/users`, {
+            method: 'POST',
+            headers: {
+                'apikey': SUPABASE_SERVICE_ROLE_KEY,
+                'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+                'Content-Type': 'application/json',
+                'Prefer': 'resolution=merge-duplicates'
+            },
+            body: JSON.stringify({ id: recordId, nickname: tagNickname, photoUrl: payloadStr })
+        });
+        if (!resp.ok)
+        {
+            console.warn(`[Supabase Mirror] HTTP保存失敗 ${resp.status} (${recordId})`);
+        }
+        return resp.ok;
+    }
+    catch (e)
+    {
+        console.warn(`[Supabase Mirror] 保存スキップ (${recordId}):`, e.message);
+        return false;
+    }
+}
+
+async function supabaseServiceSelectWithStatus(recordId)
+{
+    if (!isSupabaseServiceReady() || !recordId) { return { ok: false, value: null }; }
+    try
+    {
+        const url = `${SUPABASE_URL}/rest/v1/users?id=eq.${encodeURIComponent(recordId)}&select=photoUrl`;
+        const resp = await fetch(url, {
+            method: 'GET',
+            headers: {
+                'apikey': SUPABASE_SERVICE_ROLE_KEY,
+                'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
+            },
+            signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
+        });
+        if (!resp.ok)
+        {
+            console.warn(`[Supabase Mirror] 取得HTTPエラー ${resp.status} (${recordId})`);
+            return { ok: false, value: null };
+        }
+        const arr = await resp.json();
+        if (!Array.isArray(arr) || arr.length === 0) { return { ok: true, value: null }; }
+        const val = arr[0] && typeof arr[0].photoUrl === 'string' ? arr[0].photoUrl : '';
+        return { ok: true, value: val || null };
+    }
+    catch (e)
+    {
+        console.warn(`[Supabase Mirror] 取得スキップ (${recordId}):`, e.message);
+        return { ok: false, value: null };
+    }
+}
+
+async function supabaseServiceSelect(recordId)
+{
+    const res = await supabaseServiceSelectWithStatus(recordId);
+    return res.value;
+}
+
+async function supabaseServiceScrub(recordId, safePlaceholder = '')
+{
+    if (!isSupabaseServiceReady() || !recordId) { return false; }
+    try
+    {
+        if (!safePlaceholder)
+        {
+            const delUrl = `${SUPABASE_URL}/rest/v1/users?id=eq.${encodeURIComponent(recordId)}`;
+            const resp = await fetch(delUrl, {
+                method: 'DELETE',
+                headers: {
+                    'apikey': SUPABASE_SERVICE_ROLE_KEY,
+                    'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
+                }
+            });
+            return resp.ok;
+        }
+        return await supabaseServiceUpsert(recordId, 'migrated_v4', safePlaceholder);
+    }
+    catch (e)
+    {
+        console.warn(`[Supabase Mirror] 消去スキップ (${recordId}):`, e.message);
+        return false;
+    }
+}
+
+// 汎用非同期デバウンス暗号化Mapストア管理基盤 (イベントループ非ブロック化 + SIGTERM同期フラッシュ両対応)
+const managedStores = [];
+
+function createEncryptedMapStore({
+    label,
+    map,
+    filePath,
+    legacyPath = null,
+    debounceMs = 250,
+    skipLoadWhen = null,
+    skipSaveWhen = null,
+    filterSaveEntry = null,
+    acceptLoadEntry = null,
+    supabaseMirror = null
+})
+{
+    let timer = null;
+
+    const buildPlainObject = () =>
+    {
+        const obj = {};
+        const now = Date.now();
+        for (const [k, v] of map.entries())
+        {
+            if (!filterSaveEntry || filterSaveEntry(k, v, now))
+            {
+                obj[k] = v;
+            }
+        }
+        return obj;
+    };
+
+    const mirrorToSupabaseIfReady = (encPayload) =>
+    {
+        if (supabaseMirror && encPayload && isSupabaseServiceReady() && remoteLoadDone)
+        {
+            supabaseServiceUpsert(supabaseMirror.recordId, supabaseMirror.tag, encPayload);
+        }
+    };
+
+    const save = () =>
+    {
+        if (skipSaveWhen && skipSaveWhen(map)) { return; }
+        if (timer) { clearTimeout(timer); }
+        timer = setTimeout(async () =>
+        {
+            timer = null;
+            const obj = buildPlainObject();
+            const encPayload = await writeEncryptedJsonFileAsync(filePath, obj);
+            mirrorToSupabaseIfReady(encPayload);
+        }, debounceMs);
+    };
+
+    const flushSync = () =>
+    {
+        if (timer)
+        {
+            clearTimeout(timer);
+            timer = null;
+        }
+        if (skipSaveWhen && skipSaveWhen(map)) { return; }
+        const obj = buildPlainObject();
+        const encPayload = writeEncryptedJsonFileSync(filePath, obj);
+        mirrorToSupabaseIfReady(encPayload);
+    };
+
+    const load = () =>
+    {
+        if (skipLoadWhen && skipLoadWhen()) { return; }
+        try
+        {
+            const obj = readEncryptedJsonFile(filePath, legacyPath);
+            if (!obj || typeof obj !== 'object') { return; }
+            const now = Date.now();
+            for (const [k, v] of Object.entries(obj))
+            {
+                if (!acceptLoadEntry || acceptLoadEntry(k, v, now))
+                {
+                    map.set(k, acceptLoadEntry && acceptLoadEntry.transform ? acceptLoadEntry.transform(v) : v);
+                }
+            }
+            if (map.size > 0)
+            {
+                console.log(`[${label}] ${map.size} 件のエントリを復元完了`);
+            }
+        }
+        catch (e)
+        {
+            console.error(`[${label}] 復元エラー:`, e.message);
+        }
+    };
+
+    const handle = { save, flushSync, load };
+    managedStores.push(handle);
+    return handle;
+}
+
+// 11種の永続ストア宣言
+const revokedTokensPersistence = createEncryptedMapStore({
+    label: 'Revoked Token Store',
+    map: revokedTokens,
+    filePath: REVOKED_TOKENS_FILE,
+    filterSaveEntry: (k, exp, now) => exp > now,
+    acceptLoadEntry: Object.assign((k, exp, now) => Number(exp) > now, { transform: v => Number(v) }),
+    supabaseMirror: { recordId: 'cp_srv_revoked_tokens_v1', tag: 'srv_revoked' }
+});
+
+const sessionsPersistence = createEncryptedMapStore({
+    label: 'Session Store',
+    map: activeSessions,
+    filePath: SESSIONS_FILE,
+    legacyPath: LEGACY_SESSIONS_FILE,
+    acceptLoadEntry: (k, v, now) => Boolean(v && v.expiresAt > now && !isTokenRevoked(k, v.jti))
+});
+
+const offlineQueuePersistence = createEncryptedMapStore({
+    label: 'Offline Queue',
+    map: offlineMessageQueue,
+    filePath: QUEUE_FILE_PATH,
+    debounceMs: 200,
+    filterSaveEntry: (k, messages) => Array.isArray(messages) && messages.length > 0,
+    acceptLoadEntry: (k, messages) => Array.isArray(messages) && messages.length > 0
+});
+
+const fcmTokensPersistence = createEncryptedMapStore({
+    label: 'FCM Store',
+    map: fcmTokenStore,
+    filePath: FCM_TOKENS_FILE,
+    legacyPath: LEGACY_FCM_TOKENS_FILE
+});
+
+const offlineReadsPersistence = createEncryptedMapStore({
+    label: 'Offline Read Store',
+    map: offlineReadQueue,
+    filePath: OFFLINE_READS_FILE,
+    legacyPath: LEGACY_OFFLINE_READS_FILE
+});
+
+const attachmentAclsPersistence = createEncryptedMapStore({
+    label: 'Attachment ACL Store',
+    map: attachmentAclStore,
+    filePath: ATTACHMENT_ACLS_FILE,
+    acceptLoadEntry: (k, v) => Boolean(v && v.uploaderUid)
+});
+
+const profilesPersistence = createEncryptedMapStore({
+    label: 'Profile Store',
+    map: profileStore,
+    filePath: PROFILES_FILE
+});
+
+const phoneStorePersistence = createEncryptedMapStore({
+    label: 'Phone Store',
+    map: phoneStore,
+    filePath: PHONE_STORE_FILE,
+    supabaseMirror: { recordId: 'cp_srv_phone_store_v1', tag: 'srv_phone' }
+});
+
+const vaultSecretsPersistence = createEncryptedMapStore({
+    label: 'Vault Secrets',
+    map: vaultSecretsStore,
+    filePath: VAULT_SECRETS_FILE,
+    supabaseMirror: { recordId: 'cp_srv_vault_secrets_v1', tag: 'srv_vsec' }
+});
+
+const vaultDataPersistence = createEncryptedMapStore({
+    label: 'Vault Data Store',
+    map: vaultDataStore,
+    filePath: VAULT_STORE_FILE
+});
+
+const chatChunksPersistence = createEncryptedMapStore({
+    label: 'Chat Chunks Fallback',
+    map: chatChunkFallbackStore,
+    filePath: CHAT_CHUNKS_FILE,
+    skipLoadWhen: () => isSupabaseServiceReady(),
+    skipSaveWhen: (m) => m.size === 0
+});
+
+// 公開保存・読込APIラッパー
+const saveRevokedTokens = () => revokedTokensPersistence.save();
+const saveSessions = () => sessionsPersistence.save();
+const saveOfflineQueue = () => offlineQueuePersistence.save();
+const saveFcmTokens = () => fcmTokensPersistence.save();
+const saveOfflineReads = () => offlineReadsPersistence.save();
+const saveAttachmentAcls = () => attachmentAclsPersistence.save();
+const saveProfiles = () => profilesPersistence.save();
+const loadProfiles = () => profilesPersistence.load();
+const savePhoneStore = () => phoneStorePersistence.save();
+const loadPhoneStore = () => phoneStorePersistence.load();
+const saveVaultSecrets = () => vaultSecretsPersistence.save();
+const saveVaultDataStore = () => vaultDataPersistence.save();
+const saveChatChunkFallbackStore = () => chatChunksPersistence.save();
+
+// Render起動直後・揮発後のSupabase永続ストア復元 (通信失敗時は完了固定せず次回再試行)
+async function ensureRemoteStoresLoaded()
+{
+    if (remoteLoadDone || !isSupabaseServiceReady()) { return true; }
+    if (remoteLoadPromise) { return await remoteLoadPromise; }
+
+    remoteLoadPromise = (async () =>
+    {
+        let allSucceeded = false;
+        try
+        {
+            const [phoneRes, secretsRes, revokedRes] = await Promise.all([
+                supabaseServiceSelectWithStatus('cp_srv_phone_store_v1'),
+                supabaseServiceSelectWithStatus('cp_srv_vault_secrets_v1'),
+                supabaseServiceSelectWithStatus('cp_srv_revoked_tokens_v1')
+            ]);
+
+            if (!phoneRes.ok || !secretsRes.ok || !revokedRes.ok)
+            {
+                console.warn('[Remote Store Sync] Supabase一時障害により復元未完了（空上書き防止のため次回再試行します）');
+                return false;
+            }
+
+            const mergeRemoteEntries = (rawVal, targetMap, acceptFn, syncSaveFn, label) =>
+            {
+                if (!rawVal) { return false; }
+                const decInfo = decryptStatePayloadDetailed(rawVal);
+                if (!decInfo.data || typeof decInfo.data !== 'object') { return false; }
+                let count = 0;
+                for (const [k, v] of Object.entries(decInfo.data))
+                {
+                    if (!targetMap.has(k) && acceptFn(k, v))
+                    {
+                        targetMap.set(k, label === '失効トークン' ? Number(v) : v);
+                        count++;
+                    }
+                }
+                if (count > 0)
+                {
+                    if (syncSaveFn) { syncSaveFn(); }
+                    console.log(`[Remote Store Sync] Supabaseから ${count} 件の${label}を復元しました`);
+                }
+                return decInfo.usedPrevKey;
+            };
+
+            const now = Date.now();
+            const resavePhone = mergeRemoteEntries(phoneRes.value, phoneStore, (k, v) => Boolean(v), () => phoneStorePersistence.flushSync(), '端末登録');
+            const resaveSecrets = mergeRemoteEntries(secretsRes.value, vaultSecretsStore, (k, v) => Boolean(v), () => vaultSecretsPersistence.flushSync(), 'Vaultシークレット');
+            const resaveRevoked = mergeRemoteEntries(revokedRes.value, revokedTokens, (k, v) => Number(v) > now, null, '失効トークン');
+
+            allSucceeded = true;
+            remoteLoadDone = true;
+
+            if (resavePhone) { savePhoneStore(); }
+            if (resaveSecrets) { saveVaultSecrets(); }
+            if (resaveRevoked) { saveRevokedTokens(); }
+            return true;
+        }
+        catch (e)
+        {
+            console.warn('[Remote Store Sync] 復元警告:', e.message);
+            return false;
+        }
+        finally
+        {
+            if (allSucceeded) { remoteLoadDone = true; }
+            remoteLoadPromise = null;
+        }
+    })();
+
+    return await remoteLoadPromise;
+}
+
+async function getOrCreateVaultSecretB64(email)
+{
+    const loaded = await ensureRemoteStoresLoaded();
+    const emailHash = sha256(email);
+    const existing = vaultSecretsStore.get(emailHash);
+    if (existing && typeof existing.secretB64 === 'string' && existing.secretB64.length >= 32)
+    {
+        return existing.secretB64;
+    }
+    if (isSupabaseServiceReady() && !loaded)
+    {
+        throw new Error('Supabaseストア復元が一時失敗中のため新規Vault鍵発行を中断しました');
+    }
+    const newSecret = crypto.randomBytes(32).toString('base64');
+    enforceMapSizeCap(vaultSecretsStore, 5000);
+    vaultSecretsStore.set(emailHash, { secretB64: newSecret, createdAt: Date.now() });
+    saveVaultSecrets();
+    return newSecret;
+}
+
+// セッショントークン検証・発行・失効管理
 function extractTokenJti(token)
 {
     if (!token || typeof token !== 'string' || !token.startsWith('st1.')) { return ''; }
@@ -880,7 +788,6 @@ function extractTokenJti(token)
     }
 }
 
-// 失効トークンに紐づくアクティブWebSocket接続を即時遮断 (SEC-05)
 function disconnectRevokedWebSockets(revokedToken, revokedJti = '')
 {
     const targetHash = sha256(revokedToken);
@@ -918,7 +825,6 @@ function disconnectRevokedWebSockets(revokedToken, revokedJti = '')
     }
 }
 
-// ステートレスHMAC署名検証ヘルパー (デュアルキー移行対応)
 function verifyStatelessSignature(payloadB64, sig)
 {
     if (!payloadB64 || !sig || typeof sig !== 'string') { return false; }
@@ -938,7 +844,6 @@ function verifyStatelessSignature(payloadB64, sig)
     return false;
 }
 
-// Grace Period中トークンの再リフレッシュ済マーク登録・照合 (AUD-08是正: 通常API利用は維持しつつ/refresh増殖のみ抑止)
 function markTokenRefreshed(token, graceMs = 5 * 60 * 1000)
 {
     if (!token || typeof token !== 'string') { return; }
@@ -953,39 +858,41 @@ function isTokenAlreadyRefreshed(token)
     return Boolean(exp && exp > Date.now());
 }
 
-// トークン失効登録 (No.03 ゾンビセッション完全遮断 + WebSocket即時切断 + AUD-08未検証oldToken汚染防止)
+function isTokenRevoked(token, jti = '')
+{
+    if (!token || typeof token !== 'string') { return true; }
+    const now = Date.now();
+    const exp = revokedTokens.get(sha256(token));
+    if (exp && exp > now) { return true; }
+    if (jti)
+    {
+        const jtiExp = revokedTokens.get(`jti:${jti}`);
+        if (jtiExp && jtiExp > now) { return true; }
+    }
+    return false;
+}
+
 function revokeSessionToken(token, graceMs = 0)
 {
     if (!token || typeof token !== 'string') { return; }
     if (graceMs > 0)
     {
-        // Grace Period内は有効セッションとして維持し、猶予期間経過後に完全失効
         const graceExp = Date.now() + graceMs;
-        if (activeSessions.has(token))
-        {
-            const s = activeSessions.get(token);
-            if (s && s.expiresAt > graceExp)
-            {
-                s.expiresAt = graceExp;
-            }
-        }
-        setTimeout(() => {
-            revokeSessionToken(token, 0);
-        }, graceMs);
+        const s = activeSessions.get(token);
+        if (s && s.expiresAt > graceExp) { s.expiresAt = graceExp; }
+        setTimeout(() => { revokeSessionToken(token, 0); }, graceMs);
         return;
     }
 
     const nowTime = Date.now();
     const maxAllowedExp = nowTime + SESSION_DURATION_MS;
-    const tokenHash = sha256(token);
-    revokedTokens.set(tokenHash, maxAllowedExp);
+    revokedTokens.set(sha256(token), maxAllowedExp);
     let revokedJti = '';
     if (token.startsWith('st1.'))
     {
         try
         {
             const parts = token.split('.');
-            // AUD-08是正: HMAC署名検証を通過した正規トークンのみ jti とクランプ済み exp を登録 (VULN-124/241バイパス防止)
             if (parts.length === 3 && verifyStatelessSignature(parts[1], parts[2]))
             {
                 const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
@@ -993,8 +900,7 @@ function revokeSessionToken(token, graceMs = 0)
                 {
                     revokedJti = payload.jti;
                     const rawExp = Number(payload.exp) || maxAllowedExp;
-                    const clampedExp = Math.min(Math.max(rawExp, nowTime + 60000), maxAllowedExp);
-                    revokedTokens.set(`jti:${payload.jti}`, clampedExp);
+                    revokedTokens.set(`jti:${payload.jti}`, Math.min(Math.max(rawExp, nowTime + 60000), maxAllowedExp));
                 }
             }
         }
@@ -1002,63 +908,15 @@ function revokeSessionToken(token, graceMs = 0)
     }
     activeSessions.delete(token);
     disconnectRevokedWebSockets(token, revokedJti);
-    // VULN-241是正: 期限切れ失効トークンを優先クリーンアップして上限追い出しによる復活を防止
     for (const [k, vExp] of revokedTokens.entries())
     {
-        if (vExp && vExp < nowTime)
-        {
-            revokedTokens.delete(k);
-        }
+        if (vExp && vExp < nowTime) { revokedTokens.delete(k); }
     }
     enforceMapSizeCap(revokedTokens, 20000);
     saveRevokedTokens();
     saveSessions();
 }
-function saveSessions()
-{
-    const obj = {};
-    for (const [k, v] of activeSessions.entries())
-    {
-        obj[k] = v;
-    }
-    writeEncryptedJsonFile(SESSIONS_FILE, obj);
-}
 
-// 新DATA_DIR優先・旧SERVER_DIR配置からの互換フォールバック読取
-function readEncryptedStoreWithLegacyFallback(primaryPath, legacyPath)
-{
-    const primary = readEncryptedJsonFile(primaryPath);
-    if (primary !== null) { return primary; }
-    if (legacyPath && legacyPath !== primaryPath)
-    {
-        return readEncryptedJsonFile(legacyPath);
-    }
-    return null;
-}
-
-function loadSessions()
-{
-    try
-    {
-        const obj = readEncryptedStoreWithLegacyFallback(SESSIONS_FILE, LEGACY_SESSIONS_FILE);
-        if (!obj) { return; }
-        const now = Date.now();
-        for (const [k, v] of Object.entries(obj))
-        {
-            if (v && v.expiresAt > now && !isTokenRevoked(k, v.jti))
-            {
-                activeSessions.set(k, v);
-            }
-        }
-        console.log(`[Session Store] ${activeSessions.size} 件のアクティブセッションを復元完了`);
-    }
-    catch (e)
-    {
-        console.error('[Session Store] 復元エラー:', e.message);
-    }
-}
-
-// ステートレスHMAC署名付きセッショントークンの生成 (st1.<payloadBase64Url>.<hmacHex>)
 function createStatelessSessionToken(email, deviceUid, expiresAt, originCreatedAt = 0)
 {
     const cleanEmail = (email || '').trim().toLowerCase();
@@ -1078,31 +936,22 @@ function createStatelessSessionToken(email, deviceUid, expiresAt, originCreatedA
     return `st1.${payloadB64}.${sig}`;
 }
 
-// ステートレスHMAC署名付きセッショントークンの検証・メモリ復元 (デュアルキー＆30日絶対期限検証対応)
 function verifyAndRestoreStatelessToken(token)
 {
     if (!token || typeof token !== 'string' || !token.startsWith('st1.')) { return null; }
     if (isTokenRevoked(token)) { return null; }
     const parts = token.split('.');
-    if (parts.length !== 3) { return null; }
-    const payloadB64 = parts[1];
-    const sig = parts[2];
-    if (!verifyStatelessSignature(payloadB64, sig))
-    {
-        return null;
-    }
+    if (parts.length !== 3 || !verifyStatelessSignature(parts[1], parts[2])) { return null; }
+
     try
     {
-        const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
         const now = Date.now();
         if (!payload || !payload.uid || !payload.exp || payload.exp <= now) { return null; }
         if (isTokenRevoked(token, payload.jti || '')) { return null; }
         const createdAt = Number(payload.origIat) || Number(payload.iat) || now;
-        const MAX_ABSOLUTE_LIFETIME = 30 * 24 * 60 * 60 * 1000;
-        if (now - createdAt > MAX_ABSOLUTE_LIFETIME)
-        {
-            return null;
-        }
+        if (now - createdAt > MAX_ABSOLUTE_SESSION_LIFETIME_MS) { return null; }
+
         const restored = {
             email: payload.email || '',
             emailHash: payload.emailHash || sha256(payload.email || ''),
@@ -1123,7 +972,15 @@ function verifyAndRestoreStatelessToken(token)
     }
 }
 
-// セッショントークン＆物理端末UIDバインド厳格検証
+// トークンからアクティブセッションを取得（必要時にステートレストークン復元）
+function resolveActiveSession(token)
+{
+    if (!token || typeof token !== 'string') { return null; }
+    const existing = activeSessions.get(token);
+    if (existing) { return existing; }
+    return token.startsWith('st1.') ? verifyAndRestoreStatelessToken(token) : null;
+}
+
 function isValidSession(token, userId, slideExtension = true)
 {
     if (!token || typeof token !== 'string') { return false; }
@@ -1132,193 +989,48 @@ function isValidSession(token, userId, slideExtension = true)
         activeSessions.delete(token);
         return false;
     }
-    if (!activeSessions.has(token) && token.startsWith('st1.'))
+    const session = resolveActiveSession(token);
+    if (!session) { return false; }
+
+    const now = Date.now();
+    if (session.expiresAt <= now || isTokenRevoked(token, session.jti || ''))
     {
-        verifyAndRestoreStatelessToken(token);
-    }
-    if (activeSessions.has(token))
-    {
-        const session = activeSessions.get(token);
-        const now = Date.now();
-        if (session && session.expiresAt > now && !isTokenRevoked(token, session.jti || ''))
-        {
-            if (!isValidUidFormat(session.deviceUid))
-            {
-                console.warn('[Security Block] 不正なdeviceUidを含む無効セッションを遮断');
-                return false;
-            }
-            // SEC-04是正: userId引数が渡された場合は空文字・null・不一致すべてを厳格遮断 (undefined時のみトークン単体検証)
-            if (userId !== undefined)
-            {
-                if (typeof userId !== 'string' || !userId || session.deviceUid !== userId)
-                {
-                    console.warn(`[Security Block] 端末UID不一致または空UIDによるセッション遮断: 所持=${session.deviceUid}`);
-                    return false;
-                }
-            }
-            const MAX_ABSOLUTE_LIFETIME = 30 * 24 * 60 * 60 * 1000;
-            if (session.createdAt && (now - session.createdAt > MAX_ABSOLUTE_LIFETIME))
-            {
-                console.warn(`[Security Block] セッション絶対有効期限(30日)超過: uid=${session.deviceUid}`);
-                activeSessions.delete(token);
-                saveSessions();
-                return false;
-            }
-            if (slideExtension && (now - (session.lastExtendedAt || 0) > 3600000))
-            {
-                session.expiresAt = now + SESSION_DURATION_MS;
-                session.lastExtendedAt = now;
-                saveSessions();
-            }
-            return true;
-        }
         activeSessions.delete(token);
         saveSessions();
+        return false;
     }
-    return false;
-}
-
-
-function isTokenRevoked(token, jti = '')
-{
-    if (!token || typeof token !== 'string') { return true; }
-    const now = Date.now();
-    const tokenHash = sha256(token);
-    const exp = revokedTokens.get(tokenHash);
-    if (exp && exp > now) { return true; }
-    if (jti)
+    if (!isValidUidFormat(session.deviceUid))
     {
-        const jtiExp = revokedTokens.get(`jti:${jti}`);
-        if (jtiExp && jtiExp > now) { return true; }
+        console.warn('[Security Block] 不正なdeviceUidを含む無効セッションを遮断');
+        return false;
     }
-    return false;
+    if (userId !== undefined && (typeof userId !== 'string' || !userId || session.deviceUid !== userId))
+    {
+        console.warn(`[Security Block] 端末UID不一致または空UIDによるセッション遮断: 所持=${session.deviceUid}`);
+        return false;
+    }
+    if (session.createdAt && (now - session.createdAt > MAX_ABSOLUTE_SESSION_LIFETIME_MS))
+    {
+        console.warn(`[Security Block] セッション絶対有効期限(30日)超過: uid=${session.deviceUid}`);
+        activeSessions.delete(token);
+        saveSessions();
+        return false;
+    }
+    if (slideExtension && (now - (session.lastExtendedAt || 0) > 3600000))
+    {
+        session.expiresAt = now + SESSION_DURATION_MS;
+        session.lastExtendedAt = now;
+        saveSessions();
+    }
+    return true;
 }
 
-// HTTPヘッダーからBearerトークンを安全抽出
 function extractBearerToken(req)
 {
     const authHeader = req.headers['authorization'] || '';
-    if (authHeader.startsWith('Bearer '))
-    {
-        return authHeader.slice(7).trim();
-    }
-    return '';
+    return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 }
 
-function loadOfflineQueue()
-{
-    try
-    {
-        const obj = readEncryptedJsonFile(QUEUE_FILE_PATH);
-        if (!obj) { return; }
-        for (const [userId, messages] of Object.entries(obj))
-        {
-            if (Array.isArray(messages) && messages.length > 0)
-            {
-                offlineMessageQueue.set(userId, messages);
-            }
-        }
-        console.log(`[Offline Queue] ${offlineMessageQueue.size} ユーザー分のキューを復元完了`);
-    }
-    catch (err)
-    {
-        console.error('[Offline Queue Load Error]', err.message);
-    }
-}
-
-let saveQueueTimer = null;
-function saveOfflineQueue()
-{
-    if (saveQueueTimer) { clearTimeout(saveQueueTimer); }
-    saveQueueTimer = setTimeout(() =>
-    {
-        const obj = {};
-        for (const [userId, messages] of offlineMessageQueue.entries())
-        {
-            if (messages && messages.length > 0) { obj[userId] = messages; }
-        }
-        writeEncryptedJsonFile(QUEUE_FILE_PATH, obj);
-    }, 200);
-}
-
-
-// VULN-34是正: 添付ファイルACLの暗号化永続化保存・復元
-function saveAttachmentAcls()
-{
-    const obj = {};
-    for (const [k, v] of attachmentAclStore.entries())
-    {
-        obj[k] = v;
-    }
-    writeEncryptedJsonFile(ATTACHMENT_ACLS_FILE, obj);
-}
-
-function loadAttachmentAcls()
-{
-    try
-    {
-        const obj = readEncryptedJsonFile(ATTACHMENT_ACLS_FILE);
-        if (!obj) { return; }
-        for (const [k, v] of Object.entries(obj))
-        {
-            if (v && v.uploaderUid)
-            {
-                attachmentAclStore.set(k, v);
-            }
-        }
-        console.log(`[Attachment ACL Store] ${attachmentAclStore.size} 件のファイル認可情報を復元完了`);
-    }
-    catch (e)
-    {
-        console.error('[Attachment ACL Store] 復元エラー:', e.message);
-    }
-}
-
-function saveFcmTokens()
-{
-    const obj = {};
-    for (const [k, v] of fcmTokenStore.entries()) { obj[k] = v; }
-    writeEncryptedJsonFile(FCM_TOKENS_FILE, obj);
-}
-
-function loadFcmTokens()
-{
-    try
-    {
-        const obj = readEncryptedStoreWithLegacyFallback(FCM_TOKENS_FILE, LEGACY_FCM_TOKENS_FILE);
-        if (!obj) { return; }
-        for (const [k, v] of Object.entries(obj)) { fcmTokenStore.set(k, v); }
-        console.log(`[FCM Store] ${fcmTokenStore.size} 件のFCMトークンを復元完了`);
-    }
-    catch (e)
-    {
-        console.error('[FCM Store] トークン復元エラー:', e.message);
-    }
-}
-
-function saveOfflineReads()
-{
-    const obj = {};
-    for (const [k, v] of offlineReadQueue.entries()) { obj[k] = v; }
-    writeEncryptedJsonFile(OFFLINE_READS_FILE, obj);
-}
-
-function loadOfflineReads()
-{
-    try
-    {
-        const obj = readEncryptedStoreWithLegacyFallback(OFFLINE_READS_FILE, LEGACY_OFFLINE_READS_FILE);
-        if (!obj) { return; }
-        for (const [k, v] of Object.entries(obj)) { offlineReadQueue.set(k, v); }
-        console.log(`[Offline Read Store] ${offlineReadQueue.size} ユーザーの通知を復元完了`);
-    }
-    catch (e)
-    {
-        console.error('[Offline Read Store] 復元エラー:', e.message);
-    }
-}
-
-// 信頼プロキシホップ設定に基づく安全なクライアントIP解決 (AUD-25是正)
 function resolveClientIp(req)
 {
     const remoteIp = req && req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
@@ -1335,7 +1047,6 @@ function resolveClientIp(req)
     return forwardedIps[idx] || remoteIp;
 }
 
-// 送信先UIDがシステム上の実在ユーザーか判定 (架空UID連打によるキュー追い出しDoS防止: AUD-09/17)
 function isKnownTargetUid(uid)
 {
     if (!isValidUidFormat(uid)) { return false; }
@@ -1351,7 +1062,6 @@ function isKnownTargetUid(uid)
     return false;
 }
 
-// 既読通知キュー追加の共通ヘルパー (AUD-09/17是正: 配列件数/文字数上限＆Map上限保護)
 function enqueueOfflineRead(fromUserId, targetUserId, messageIds)
 {
     const safeIds = Array.isArray(messageIds)
@@ -1375,7 +1085,6 @@ function enqueueOfflineRead(fromUserId, targetUserId, messageIds)
     return { queued: true, size: rq.length };
 }
 
-// 同一暗号文パケット重複排除キー生成 (WS/HTTP同時送信は排除しつつ再暗号化リトライは通す)
 function buildChatDedupKey(fromUserId, targetUserId, data)
 {
     if (!data || !data.messageId) { return ''; }
@@ -1385,7 +1094,6 @@ function buildChatDedupKey(fromUserId, targetUserId, data)
     return ivPart ? `${fromUserId}:${targetUserId}:${data.messageId}:${ivPart}` : `${fromUserId}:${targetUserId}:${data.messageId}`;
 }
 
-// オフラインキュー追加・置換共通ヘルパー (再送時は旧暗号文を新暗号文で差し替え)
 function upsertOfflineChatPacket(targetUserId, packet, logPrefix = 'Chat Queue')
 {
     if (!offlineMessageQueue.has(targetUserId))
@@ -1415,7 +1123,6 @@ function upsertOfflineChatPacket(targetUserId, packet, logPrefix = 'Chat Queue')
         }
     }
 
-    // AUD-25是正: 同一送信者(fromUserId)の保留パケットのみ置換を許可し第三者による破壊を防止
     const existingIdx = packet.messageId
         ? queue.findIndex(m => m.messageId && m.messageId === packet.messageId && m.fromUserId === packet.fromUserId)
         : -1;
@@ -1438,7 +1145,6 @@ function upsertOfflineChatPacket(targetUserId, packet, logPrefix = 'Chat Queue')
     console.log(`[${logPrefix}] 相手(${targetUserId})宛てキュー保管完了 (subType=${packet.subType || 'normal'}, 保留計: ${queue.length}件)`);
 }
 
-// チャット送信レートリミット共通判定 (HTTP/WS共通でUID毎最大30件/秒)
 function isChatSendRateLimited(fromUserId)
 {
     const nowTime = Date.now();
@@ -1458,7 +1164,6 @@ function isChatSendRateLimited(fromUserId)
     return false;
 }
 
-// JSONリクエストボディの取得ヘルパー (AUD-09是正: Buffer.concat最適化＆413識別化)
 function parseJsonBody(req, maxBytes = 5 * 1024 * 1024)
 {
     return new Promise((resolve, reject) =>
@@ -1501,32 +1206,14 @@ function parseJsonBody(req, maxBytes = 5 * 1024 * 1024)
     });
 }
 
-// グレースフルシャットダウン用同期フラッシュ
 function flushAllStoresSync()
 {
     try
     {
-        if (saveQueueTimer)
+        for (const store of managedStores)
         {
-            clearTimeout(saveQueueTimer);
-            saveQueueTimer = null;
+            store.flushSync();
         }
-        const queueObj = {};
-        for (const [userId, messages] of offlineMessageQueue.entries())
-        {
-            if (messages && messages.length > 0) { queueObj[userId] = messages; }
-        }
-        writeEncryptedJsonFile(QUEUE_FILE_PATH, queueObj);
-        saveSessions();
-        saveRevokedTokens();
-        saveFcmTokens();
-        saveOfflineReads();
-        saveAttachmentAcls();
-        saveProfiles();
-        savePhoneStore();
-        saveVaultSecrets();
-        saveVaultDataStore();
-        saveChatChunkFallbackStore();
         console.log('[Graceful Shutdown] 全永続化ストアの暗号化同期保存が完了しました');
     }
     catch (e)
@@ -1535,18 +1222,18 @@ function flushAllStoresSync()
     }
 }
 
+function sendJson(res, statusCode, payload)
+{
+    res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(payload));
+    return true;
+}
+
 // 起動時ロードと定期クリーンアップ開始
-loadRevokedTokens();
-loadSessions();
-loadOfflineQueue();
-loadFcmTokens();
-loadOfflineReads();
-loadAttachmentAcls();
-loadProfiles();
-loadPhoneStore();
-loadVaultSecrets();
-loadVaultDataStore();
-loadChatChunkFallbackStore();
+for (const store of managedStores)
+{
+    store.load();
+}
 ensureRemoteStoresLoaded();
 
 setInterval(() =>
@@ -1630,6 +1317,7 @@ module.exports = {
     isTokenRevoked,
     createStatelessSessionToken,
     verifyAndRestoreStatelessToken,
+    resolveActiveSession,
     isValidSession,
     extractBearerToken,
     saveOfflineQueue,
@@ -1660,6 +1348,7 @@ module.exports = {
     supabaseServiceSelect,
     supabaseServiceScrub,
     parseJsonBody,
+    sendJson,
     flushAllStoresSync
 };
 
@@ -2028,10 +1717,187 @@ module.exports = {
 return module.exports;
 })({ exports: {} }, {});
 
+// ==================== [Module: ./modules/chatRelayService.js] ====================
+__internalModules['./modules/chatRelayService'] = (function(module, exports) {
+// 変更日時：2026年11月30日 14時25分
+// [サーバーモジュール] HTTP / WebSocket 共通のE2EEチャット中継・既読通知・復号エラー配送サービス
+
+const {
+    fcmTokenStore,
+    recentChatPacketIds,
+    users,
+    enforceMapSizeCap,
+    enqueueOfflineRead,
+    buildChatDedupKey,
+    upsertOfflineChatPacket
+} = __requireModule('./modules/stateStore');
+const { sendChatMessagePush, buildChatFcmPayload } = __requireModule('./modules/pushAndMail');
+
+const WS_OPEN = 1;
+
+// 許可済み暗号化添付ファイルURLの形式検証
+function isTrustedAttachmentUrl(rawUrl)
+{
+    if (typeof rawUrl !== 'string' || rawUrl.length > 512) { return false; }
+    return /^https:\/\/cellphone-signaling-server\.onrender\.com\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl) ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl);
+}
+
+// 受信チャットパケットの許可フィールド再構築・重複排除・WS即時中継・オフラインキュー保管・FCM通知
+function relayEncryptedChatPacket({ fromUserId, targetUserId, pktType, rawData, queueLogPrefix })
+{
+    const targetEntry = users.get(targetUserId);
+    const senderName = users.get(fromUserId)?.name || '友だち';
+    const rawSub = typeof rawData.subType === 'string' ? rawData.subType : '';
+    const cleanSubType = ['edit', 'unsend', 'normal', ''].includes(rawSub) ? rawSub : '';
+    const cleanMessageId = typeof rawData.messageId === 'string' ? rawData.messageId.trim().slice(0, 128) : '';
+    const cleanTargetMessageId = typeof rawData.targetMessageId === 'string' ? rawData.targetMessageId.trim().slice(0, 128) : '';
+    const isMutation = (cleanSubType === 'unsend' || cleanSubType === 'edit');
+    const isKeyPacket = (pktType === 'chat_key_ping' || pktType === 'chat_key_pong');
+
+    const dedupKey = buildChatDedupKey(fromUserId, targetUserId, { messageId: cleanMessageId, iv: rawData.iv });
+    const alreadyProcessed = dedupKey ? recentChatPacketIds.has(dedupKey) : false;
+    if (dedupKey)
+    {
+        enforceMapSizeCap(recentChatPacketIds, 5000);
+        recentChatPacketIds.set(dedupKey, Date.now());
+    }
+
+    const safePacket = {
+        type: pktType,
+        fromUserId: fromUserId,
+        fromName: senderName,
+        senderName: senderName,
+        targetUserId: targetUserId,
+        messageId: cleanMessageId,
+        subType: cleanSubType,
+        targetMessageId: cleanTargetMessageId,
+        text: typeof rawData.text === 'string' ? rawData.text.slice(0, 5000) : '',
+        iv: typeof rawData.iv === 'string' ? rawData.iv.slice(0, 128) : '',
+        cipher: typeof rawData.cipher === 'string' ? rawData.cipher.slice(0, 512 * 1024) : '',
+        senderPubKey: typeof rawData.senderPubKey === 'string' ? rawData.senderPubKey.slice(0, 512) : '',
+        senderPubSig: typeof rawData.senderPubSig === 'string' ? rawData.senderPubSig.slice(0, 512) : '',
+        timestamp: Number(rawData.timestamp) || Date.now()
+    };
+
+    if (rawData.pfsCapable === true || rawData.pfsCapable === 'true') { safePacket.pfsCapable = true; }
+    if (typeof rawData.pfsCapSig === 'string' && rawData.pfsCapSig) { safePacket.pfsCapSig = rawData.pfsCapSig.slice(0, 512); }
+    if (rawData.aadCapable === true || rawData.aadCapable === 'true') { safePacket.aadCapable = true; }
+    if (typeof rawData.aadCapSig === 'string' && rawData.aadCapSig) { safePacket.aadCapSig = rawData.aadCapSig.slice(0, 512); }
+    if (rawData.aadVer) { safePacket.aadVer = Number(rawData.aadVer) || 1; }
+    if (rawData.pfsVer) { safePacket.pfsVer = Number(rawData.pfsVer) || 2; }
+    if (typeof rawData.ephemPub === 'string' && rawData.ephemPub) { safePacket.ephemPub = rawData.ephemPub.slice(0, 512); }
+    if (typeof rawData.ephemSig === 'string' && rawData.ephemSig) { safePacket.ephemSig = rawData.ephemSig.slice(0, 512); }
+    if (rawData.imageBase64 && typeof rawData.imageBase64 === 'string' && rawData.imageBase64.length <= 512 * 1024)
+    {
+        safePacket.imageBase64 = rawData.imageBase64;
+    }
+    if (isTrustedAttachmentUrl(rawData.fileUrl))
+    {
+        safePacket.fileUrl = rawData.fileUrl;
+        safePacket.fileName = typeof rawData.fileName === 'string' ? rawData.fileName.slice(0, 128) : '';
+        safePacket.fileSize = Number(rawData.fileSize) || 0;
+    }
+
+    let sentViaWs = false;
+    if (targetEntry && targetEntry.ws.readyState === WS_OPEN)
+    {
+        if (!alreadyProcessed)
+        {
+            targetEntry.ws.send(JSON.stringify(safePacket));
+            console.log(`[${queueLogPrefix}] Forwarded message from ${fromUserId} to ${targetUserId} (subType=${cleanSubType || 'normal'})`);
+        }
+        sentViaWs = true;
+    }
+
+    if (!sentViaWs || isMutation)
+    {
+        upsertOfflineChatPacket(targetUserId, safePacket, queueLogPrefix);
+    }
+
+    if (!isKeyPacket && !alreadyProcessed)
+    {
+        const targetFcm = fcmTokenStore.get(targetUserId) || fcmTokenStore.get(targetUserId.trim());
+        if (targetFcm && targetFcm.fcmToken)
+        {
+            sendChatMessagePush(targetFcm.fcmToken, buildChatFcmPayload(senderName, fromUserId, safePacket));
+        }
+    }
+
+    return {
+        sentViaWs,
+        alreadyProcessed,
+        cleanMessageId
+    };
+}
+
+// 既読通知のサニタイズ・WS即時中継・オフライン既読キュー二重保持
+function relayChatReadReceipt({ fromUserId, targetUserId, rawMessageIds, maxIdLen = 128, maxCount = 200, logPrefix = 'Chat Read' })
+{
+    const safeIds = Array.isArray(rawMessageIds)
+        ? rawMessageIds.filter(id => typeof id === 'string' && id.trim().length > 0 && id.length <= maxIdLen).slice(0, maxCount)
+        : [];
+    if (safeIds.length === 0)
+    {
+        return { valid: false, forwarded: false, queuedSize: 0 };
+    }
+
+    const targetEntry = users.get(targetUserId);
+    let forwarded = false;
+    if (targetEntry && targetEntry.ws.readyState === WS_OPEN)
+    {
+        targetEntry.ws.send(JSON.stringify({
+            type: 'chat_read',
+            fromUserId: fromUserId,
+            targetUserId: targetUserId,
+            messageIds: safeIds
+        }));
+        forwarded = true;
+    }
+
+    const readRes = enqueueOfflineRead(fromUserId, targetUserId, safeIds);
+    if (!readRes.queued)
+    {
+        console.warn(`[${logPrefix} Warning] 既読キュー上限(300件)到達のため新規追加を遮断: target=${targetUserId}`);
+    }
+    console.log(`[${logPrefix}] 相手(${targetUserId})宛て既読通知を保持 (保留計: ${readRes.size}件, WS即時=${forwarded})`);
+    return { valid: true, forwarded, queuedSize: readRes.size };
+}
+
+// 復号失敗エラー通知のWS即時中継
+function relayChatDecryptError(fromUserId, targetUserId, rawMessageId)
+{
+    const messageId = String(rawMessageId || '').trim().slice(0, 128);
+    if (!fromUserId || !targetUserId || !messageId) { return false; }
+    const targetEntry = users.get(targetUserId);
+    if (targetEntry && targetEntry.ws.readyState === WS_OPEN)
+    {
+        targetEntry.ws.send(JSON.stringify({
+            type: 'chat_decrypt_error',
+            fromUserId: fromUserId,
+            targetUserId: targetUserId,
+            messageId: messageId,
+            timestamp: Date.now()
+        }));
+        return true;
+    }
+    return false;
+}
+
+module.exports = {
+    isTrustedAttachmentUrl,
+    relayEncryptedChatPacket,
+    relayChatReadReceipt,
+    relayChatDecryptError
+};
+
+return module.exports;
+})({ exports: {} }, {});
+
 // ==================== [Module: ./modules/httpAuthRoutes.js] ====================
 __internalModules['./modules/httpAuthRoutes'] = (function(module, exports) {
-// 変更日時：2026年11月27日 09時52分
-// [サーバーモジュール] 二段階認証OTP・セッション管理・FCMデバイストークン登録HTTPルート
+// 変更日時：2026年11月30日 14時26分
+// [サーバーモジュール] 二段階認証OTP・端末鍵認証・セッション管理・FCMデバイストークン登録HTTPルート
 
 const crypto = require('crypto');
 const {
@@ -2059,21 +1925,25 @@ const {
     isTokenRevoked,
     createStatelessSessionToken,
     verifyAndRestoreStatelessToken,
+    resolveActiveSession,
     isValidSession,
     extractBearerToken,
     saveFcmTokens,
-    parseJsonBody
+    parseJsonBody,
+    sendJson
 } = __requireModule('./modules/stateStore');
 const { createMailTransporter, sendMailViaGas } = __requireModule('./modules/pushAndMail');
 
 const DEFAULT_FALLBACK_GOOGLE_CLIENT_ID = '450002782155-c9n0242g8rt89025gjjpvpleps61puo8.apps.googleusercontent.com';
+const DEVICE_UID_STRICT_REGEX = /^u_[a-zA-Z0-9]{8,40}$/;
+const NONCE_FORMAT_REGEX = /^[A-Za-z0-9_-]{16,64}$/;
+const AUTH_NONCE_TTL_MS = 130000;
+
 let warnedDefaultGoogleClientId = false;
 let cachedGoogleJwks = null;
 let cachedGoogleJwksExpiresAt = 0;
 let lastForcedJwksFetchAt = 0;
-const AUTH_NONCE_TTL_MS = 130000;
 
-// タイムスタンプ鮮度検証 (過去60秒〜未来15秒: Nonce保持130秒内に完全収容: AUD-25)
 function isFreshAuthTimestamp(timestamp)
 {
     if (!Number.isFinite(timestamp) || timestamp <= 0) { return false; }
@@ -2081,7 +1951,6 @@ function isFreshAuthTimestamp(timestamp)
     return diff >= -15000 && diff <= 60000;
 }
 
-// 認証済みNonce記録 (上限保護付き: AUD-25 / NEW-11分離)
 function recordAuthNonce(nonce)
 {
     if (!nonce) { return; }
@@ -2094,7 +1963,6 @@ function recordAuthNonce(nonce)
     setTimeout(() => { seenAuthNonces.delete(nonce); }, AUTH_NONCE_TTL_MS);
 }
 
-// 他アカウントが所有しているdeviceUidとの衝突検証 (AUD-03: 同一アカウントのログイン互換性は100%維持)
 function isDeviceUidOwnedByAnotherEmail(deviceUid, email)
 {
     const cleanUid = (deviceUid || '').trim();
@@ -2110,7 +1978,82 @@ function isDeviceUidOwnedByAnotherEmail(deviceUid, email)
     return false;
 }
 
-// 環境変数 GOOGLE_WEB_CLIENT_IDS / GOOGLE_WEB_CLIENT_ID から許可クライアントID一覧を取得
+// ECDSA P-256 公開鍵PEM署名検証の共通ヘルパー
+function verifyEcdsaSignature(rawPubKey, candidateMessages, signatureB64)
+{
+    try
+    {
+        const cleanPub = String(rawPubKey || '').trim().replace(/\s+/g, '');
+        if (!cleanPub || !signatureB64) { return false; }
+        const pem = `-----BEGIN PUBLIC KEY-----\n${cleanPub}\n-----END PUBLIC KEY-----`;
+        const sigBuf = Buffer.from(signatureB64, 'base64');
+        const list = Array.isArray(candidateMessages) ? candidateMessages : [candidateMessages];
+        return list.some(msg =>
+        {
+            const verifier = crypto.createVerify('SHA256');
+            verifier.update(msg);
+            return verifier.verify(pem, sigBuf);
+        });
+    }
+    catch (e)
+    {
+        return false;
+    }
+}
+
+// セッショントークン発行・メモリ登録・保存の共通ヘルパー
+function issueAndStoreSession(email, deviceUid, originCreatedAt = 0)
+{
+    const now = Date.now();
+    const expiresAt = now + SESSION_DURATION_MS;
+    const effOrigin = originCreatedAt > 0 ? originCreatedAt : now;
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const sessionToken = createStatelessSessionToken(cleanEmail, deviceUid, expiresAt, effOrigin);
+    enforceMapSizeCap(activeSessions, 5000);
+    activeSessions.set(sessionToken, {
+        email: cleanEmail,
+        emailHash: sha256(cleanEmail),
+        deviceUid,
+        createdAt: effOrigin,
+        expiresAt,
+        lastExtendedAt: now
+    });
+    saveSessions();
+    return { sessionToken, expiresAt };
+}
+
+// 端末認証系APIの共通プレ検証 (UID形式・許可メール・タイムスタンプ鮮度・Nonce形式とリプレイ)
+function validateSignedDeviceAuthEnvelope(res, { email, deviceUid, timestamp, nonce })
+{
+    if (!DEVICE_UID_STRICT_REGEX.test(deviceUid))
+    {
+        sendJson(res, 400, { success: false, error: '端末固有識別子(deviceUid)が不正です' });
+        return null;
+    }
+    const emailHash = sha256(email);
+    if (!ALLOWED_EMAIL_HASHES.has(emailHash))
+    {
+        sendJson(res, 403, { success: false, error: 'アクセスが許可されていないアカウントです' });
+        return null;
+    }
+    if (!isFreshAuthTimestamp(timestamp))
+    {
+        sendJson(res, 401, { success: false, error: 'リクエストの有効期限が切れています' });
+        return null;
+    }
+    if (!NONCE_FORMAT_REGEX.test(nonce))
+    {
+        sendJson(res, 400, { success: false, error: 'Nonce形式が不正です' });
+        return null;
+    }
+    if (seenAuthNonces.has(nonce))
+    {
+        sendJson(res, 401, { success: false, error: 'リプレイ攻撃が検出されました' });
+        return null;
+    }
+    return emailHash;
+}
+
 function getAllowedGoogleClientIds()
 {
     const raw = (process.env.GOOGLE_WEB_CLIENT_IDS || process.env.GOOGLE_WEB_CLIENT_ID || '').trim();
@@ -2126,7 +2069,6 @@ function getAllowedGoogleClientIds()
     return raw.split(',').map(s => s.trim()).filter(Boolean);
 }
 
-// Google OAuth2 JWKS公開鍵のキャッシュ取得 (AUD-36是正: 強制再取得60秒クールダウン＆5秒タイムアウト)
 async function fetchGoogleJwks(forceRefresh = false)
 {
     const now = Date.now();
@@ -2150,7 +2092,6 @@ async function fetchGoogleJwks(forceRefresh = false)
     return cachedGoogleJwks;
 }
 
-// Google IDトークンのクレーム共通検証
 function validateGoogleClaims(payload, expectedEmail, requireIssuer)
 {
     if (!payload || typeof payload !== 'object') { return false; }
@@ -2170,7 +2111,6 @@ function validateGoogleClaims(payload, expectedEmail, requireIssuer)
     return Boolean(tokenEmail && tokenEmail === expectedEmail);
 }
 
-// Google IDトークンの暗号署名＆クレーム検証 (JWKS優先・失敗時tokeninfoフォールバック)
 async function verifyGoogleIdToken(idToken, expectedEmail)
 {
     const cleanToken = (idToken || '').trim();
@@ -2222,30 +2162,26 @@ async function verifyGoogleIdToken(idToken, expectedEmail)
     }
 }
 
-// メールアドレス・端末UIDに一致する有効セッション所持判定
 function hasValidEmailSession(sessionToken, deviceUid, emailHash)
 {
     if (!sessionToken || !isValidSession(sessionToken, deviceUid, false)) { return false; }
-    const sess = activeSessions.get(sessionToken) || verifyAndRestoreStatelessToken(sessionToken);
+    const sess = resolveActiveSession(sessionToken);
     if (!sess) { return false; }
     const sessEmailHash = sess.emailHash || sha256(sess.email || '');
     return Boolean(sessEmailHash && sessEmailHash === emailHash);
 }
 
-// Supabaseリモート認証ストア復元待機 ＆ 一時障害時503 Fail-Closed共通ガード (NEW-04是正)
 async function requireRemoteAuthStoresReady(res)
 {
     const loaded = await ensureRemoteStoresLoaded();
     if (isSupabaseServiceReady() && !loaded)
     {
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: '認証ストアを一時復元中のため、少し待ってから再試行してください' }));
+        sendJson(res, 503, { success: false, error: '認証ストアを一時復元中のため、少し待ってから再試行してください' });
         return false;
     }
     return true;
 }
 
-// OTP検証時の端末公開鍵所持証明(ECDSA署名)検証ヘルパー (NEW-05是正)
 function verifyOtpKeyOwnershipProof(email, deviceUid, inputCode, body)
 {
     const devicePubKey = (body.devicePubKey || '').trim();
@@ -2255,15 +2191,14 @@ function verifyOtpKeyOwnershipProof(email, deviceUid, inputCode, body)
 
     if (!signature)
     {
-        const requireStrict = process.env.REQUIRE_OTP_KEY_PROOF === 'true';
-        if (requireStrict)
+        if (process.env.REQUIRE_OTP_KEY_PROOF === 'true')
         {
             return { ok: false, status: 400, error: '端末鍵の電子署名証明(signature)が必要です' };
         }
         return { ok: true, usedLegacyNoSig: true };
     }
 
-    if (!devicePubKey || !isFreshAuthTimestamp(timestamp) || !/^[A-Za-z0-9_-]{16,64}$/.test(nonce))
+    if (!devicePubKey || !isFreshAuthTimestamp(timestamp) || !NONCE_FORMAT_REGEX.test(nonce))
     {
         return { ok: false, status: 400, error: '端末鍵証明のタイムスタンプまたはNonce形式が不正です' };
     }
@@ -2272,35 +2207,18 @@ function verifyOtpKeyOwnershipProof(email, deviceUid, inputCode, body)
         return { ok: false, status: 401, error: 'リプレイ攻撃が検出されました' };
     }
 
-    try
+    const candidates = [
+        `OTP_KEY_AUTH:${email}:${deviceUid}:${inputCode}:${timestamp}:${nonce}`,
+        `DEVICE_LINK:${email}:${deviceUid}:${timestamp}:${nonce}`
+    ];
+    if (!verifyEcdsaSignature(devicePubKey, candidates, signature))
     {
-        const cleanPub = devicePubKey.replace(/\s+/g, '');
-        const pem = `-----BEGIN PUBLIC KEY-----\n${cleanPub}\n-----END PUBLIC KEY-----`;
-        const candidates = [
-            `OTP_KEY_AUTH:${email}:${deviceUid}:${inputCode}:${timestamp}:${nonce}`,
-            `DEVICE_LINK:${email}:${deviceUid}:${timestamp}:${nonce}`
-        ];
-        const sigBuf = Buffer.from(signature, 'base64');
-        const matched = candidates.some(msg =>
-        {
-            const verifier = crypto.createVerify('SHA256');
-            verifier.update(msg);
-            return verifier.verify(pem, sigBuf);
-        });
-        if (!matched)
-        {
-            return { ok: false, status: 401, error: '端末暗号鍵の所持署名検証に失敗しました' };
-        }
-        recordAuthNonce(nonce);
-        return { ok: true, usedLegacyNoSig: false };
+        return { ok: false, status: 401, error: '端末暗号鍵の所持署名検証に失敗しました' };
     }
-    catch (e)
-    {
-        return { ok: false, status: 401, error: '端末暗号鍵の署名形式が不正です' };
-    }
+    recordAuthNonce(nonce);
+    return { ok: true, usedLegacyNoSig: false };
 }
 
-// 認証済みユーザー向けに時限TURN資格情報を安全生成 (RFC 5766 HMAC-SHA1または環境変数フォールバック)
 function buildDynamicTurnCredentials(deviceUid)
 {
     const rawUrls = (process.env.TURN_URLS || '').trim();
@@ -2331,33 +2249,29 @@ function buildDynamicTurnCredentials(deviceUid)
     return { urls, username: staticUser, credential: staticPass, ttlSeconds: 3600 };
 }
 
-// 認証およびFCM登録系HTTPエンドポイントの処理 (処理した場合は true を返す)
 async function handleAuthRoutes(req, res, url)
 {
     const pathname = url.split('?')[0];
 
-    // [API 0] 動的TURN資格情報取得: GET /api/turn/credentials (認証セッション必須)
+    // [API 0] 動的TURN資格情報取得: GET /api/turn/credentials
     if (req.method === 'GET' && pathname === '/api/turn/credentials')
     {
         const token = extractBearerToken(req);
         const deviceUid = String(req.headers['x-device-uid'] || '').trim();
         if (!token || !isValidUidFormat(deviceUid) || !isValidSession(token, deviceUid, false))
         {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-            return true;
+            return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
         }
         const turnInfo = buildDynamicTurnCredentials(deviceUid);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
+        return sendJson(res, 200, {
             success: true,
             urls: turnInfo.urls,
             username: turnInfo.username,
             credential: turnInfo.credential,
             ttlSeconds: turnInfo.ttlSeconds
-        }));
-        return true;
+        });
     }
+
     // [API 1] OTP送信: POST /api/auth/send-otp
     if (req.method === 'POST' && url === '/api/auth/send-otp')
     {
@@ -2366,21 +2280,16 @@ async function handleAuthRoutes(req, res, url)
         {
             const body = await parseJsonBody(req);
             email = (body.email || '').trim().toLowerCase();
-
             if (!email)
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'メールアドレスが指定されていません' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: 'メールアドレスが指定されていません' });
             }
 
             const emailHash = sha256(email);
             if (!ALLOWED_EMAIL_HASHES.has(emailHash))
             {
                 console.warn(`[Auth Warning] 未許可メールアドレスのOTP要求を遮断: ${maskEmail(email)}`);
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'このGoogleアカウントはアクセス許可リストに存在しません' }));
-                return true;
+                return sendJson(res, 403, { success: false, error: 'このGoogleアカウントはアクセス許可リストに存在しません' });
             }
 
             const now = Date.now();
@@ -2388,9 +2297,7 @@ async function handleAuthRoutes(req, res, url)
             if (now - lastSent < 60000)
             {
                 const remainSec = Math.ceil((60000 - (now - lastSent)) / 1000);
-                res.writeHead(429, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: `認証コードは送信済みです。再送信まであと ${remainSec} 秒お待ちください` }));
-                return true;
+                return sendJson(res, 429, { success: false, error: `認証コードは送信済みです。再送信まであと ${remainSec} 秒お待ちください` });
             }
             enforceMapSizeCap(emailOtpCooldownTracker, 2000);
             emailOtpCooldownTracker.set(email, now);
@@ -2402,10 +2309,7 @@ async function handleAuthRoutes(req, res, url)
 
             const targetEmail = APPROVAL_ROUTING[email] || email;
             const maskedTarget = maskEmail(targetEmail);
-            const maskedCode = `${code.slice(0, 2)}****`;
-
-            console.log(`[Auth OTP] ログイン試行: ${maskEmail(email)} (相互承認) -> 送信先: ${maskedTarget} (${maskedCode})`);
-
+            console.log(`[Auth OTP] ログイン試行: ${maskEmail(email)} (相互承認) -> 送信先: ${maskedTarget} (${code.slice(0, 2)}****)`);
 
             const mailSubject = `【CellPhone App】${email} からのログイン承認要求`;
             const mailText = `CellPhone App にて「${email}」がログインを試行しています。\n\n心当たりがある場合は、以下の6桁の承認コードをLINE等で相手にお伝えください。\n\n承認コード: ${code}\n\n※このコードの有効期限は5分間です。\n※心当たりのない場合は絶対に他人にコードを教えないでください。`;
@@ -2427,7 +2331,6 @@ async function handleAuthRoutes(req, res, url)
             {
                 try
                 {
-                    console.log(`[GAS Mail] 送信開始: ${maskedTarget} via ${gasUrl.slice(0, 45)}...`);
                     const gasRes = await sendMailViaGas(gasUrl, {
                         to: targetEmail,
                         subject: mailSubject,
@@ -2435,7 +2338,6 @@ async function handleAuthRoutes(req, res, url)
                         html: mailHtml
                     });
                     delivered = Boolean(gasRes && gasRes.success !== false);
-                    console.log(`[GAS Mail] 送信結果:`, delivered ? '成功' : `失敗(${JSON.stringify(gasRes).slice(0, 120)})`);
                 }
                 catch (gasErr)
                 {
@@ -2450,15 +2352,13 @@ async function handleAuthRoutes(req, res, url)
                 {
                     try
                     {
-                        const mailOptions = {
+                        await transporter.sendMail({
                             from: `"CellPhone App 相互承認" <${process.env.GMAIL_USER}>`,
                             to: targetEmail,
                             subject: mailSubject,
                             text: mailText,
                             html: mailHtml
-                        };
-
-                        await transporter.sendMail(mailOptions);
+                        });
                         delivered = true;
                         console.log(`[Cross-Auth OTP Email] SMTP送信完了: ${maskedTarget}`);
                     }
@@ -2471,26 +2371,20 @@ async function handleAuthRoutes(req, res, url)
 
             if (delivered)
             {
-                // NEW-02是正: HTTPレスポンスからOTPコードを完全除去し相互承認前提を厳守
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
+                return sendJson(res, 200, {
                     success: true,
                     message: `承認コードを「${maskedTarget}」宛てに送信しました。\n相手の方からLINE等でコードを受け取ってください。`,
                     targetNotice: maskedTarget
-                }));
+                });
             }
-            else
-            {
-                otpStore.delete(email);
-                emailOtpCooldownTracker.delete(email);
-                const statusCode = (gasUrl || createMailTransporter()) ? 502 : 500;
-                const errMsg = statusCode === 502
-                    ? '承認コードメールの送信に失敗しました。しばらく待ってから再試行してください。'
-                    : 'メール送信設定が未構成のため認証コードを発行できません。管理者へお問い合わせください。';
-                res.writeHead(statusCode, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: errMsg }));
-            }
-            return true;
+
+            otpStore.delete(email);
+            emailOtpCooldownTracker.delete(email);
+            const statusCode = (gasUrl || createMailTransporter()) ? 502 : 500;
+            const errMsg = statusCode === 502
+                ? '承認コードメールの送信に失敗しました。しばらく待ってから再試行してください。'
+                : 'メール送信設定が未構成のため認証コードを発行できません。管理者へお問い合わせください。';
+            return sendJson(res, statusCode, { success: false, error: errMsg });
         }
         catch (err)
         {
@@ -2500,15 +2394,11 @@ async function handleAuthRoutes(req, res, url)
                 emailOtpCooldownTracker.delete(email);
             }
             console.error('[OTP Send Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: '認証コード送信中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: '認証コード送信中にエラーが発生しました' });
         }
     }
 
-
     // [API 2.2] 端末暗号鍵による自己完結・即時ログイン: POST /api/auth/verify-device-key
-    // NEW-04是正: ストア復元503 Fail-Closed ＆ 未認証初回登録バイパスを完全撤廃しGoogle IDトークン/有効セッション必須化
     if (req.method === 'POST' && url === '/api/auth/verify-device-key')
     {
         try
@@ -2526,147 +2416,60 @@ async function handleAuthRoutes(req, res, url)
 
             if (!email || !deviceUid || !devicePubKey || !signature || !timestamp || !nonce)
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証パラメータが不足しています' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: '認証パラメータが不足しています' });
             }
 
-            if (!/^u_[a-zA-Z0-9]{8,40}$/.test(deviceUid))
+            const emailHash = validateSignedDeviceAuthEnvelope(res, { email, deviceUid, timestamp, nonce });
+            if (!emailHash) { return true; }
+
+            const sigData = `DEVICE_KEY_AUTH:${email}:${deviceUid}:${timestamp}:${nonce}`;
+            if (!verifyEcdsaSignature(devicePubKey, sigData, signature))
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '端末固有識別子(deviceUid)が不正です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '端末の暗号鍵署名が一致しません' });
             }
 
-            const emailHash = sha256(email);
-            if (!ALLOWED_EMAIL_HASHES.has(emailHash))
-            {
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'アクセスが許可されていないアカウントです' }));
-                return true;
-            }
-
-            // 鮮度検証 (過去60秒〜未来15秒: AUD-25)
-            if (!isFreshAuthTimestamp(timestamp))
-            {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'リクエストの有効期限が切れています' }));
-                return true;
-            }
-
-            // Nonce形式検証 (VULN-242是正)
-            if (!/^[A-Za-z0-9_-]{16,64}$/.test(nonce))
-            {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'Nonce形式が不正です' }));
-                return true;
-            }
-
-            // Nonceリプレイ検証 (NEW-11是正: seenAuthNoncesへ分離)
-            if (seenAuthNonces.has(nonce))
-            {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'リプレイ攻撃が検出されました' }));
-                return true;
-            }
-
-            // 1. 端末ハードウェアECDSA署名検証を最優先で実施
-            const incomingCleanPub = devicePubKey.trim().replace(/\s+/g, '');
-            let verified = false;
-            try
-            {
-                const pem = `-----BEGIN PUBLIC KEY-----\n${incomingCleanPub}\n-----END PUBLIC KEY-----`;
-                const sigData = `DEVICE_KEY_AUTH:${email}:${deviceUid}:${timestamp}:${nonce}`;
-                const verifier = crypto.createVerify('SHA256');
-                verifier.update(sigData);
-                verified = verifier.verify(pem, Buffer.from(signature, 'base64'));
-            }
-            catch (e)
-            {
-                console.warn('[Device Key Auth] 署名パース失敗:', e.message);
-            }
-
-            if (!verified)
-            {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '端末の暗号鍵署名が一致しません' }));
-                return true;
-            }
-
-            // AUD-03是正: 他アカウント所有のdeviceUid詐称を遮断 (同一アカウントのログイン互換は完全維持)
             if (isDeviceUidOwnedByAnotherEmail(deviceUid, email))
             {
                 console.warn(`[Device Key Auth Blocked] 他アカウント所有UIDとの重複を遮断: ${maskEmail(email)} (UID: ${deviceUid})`);
-                res.writeHead(409, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'この端末識別子は別アカウントに紐づいています' }));
-                return true;
+                return sendJson(res, 409, { success: false, error: 'この端末識別子は別アカウントに紐づいています' });
             }
 
-            // 2. 登録済み公開鍵照合 (NEW-04是正: 未登録時も無認証自己署名での登録を禁止しセッション/Google証明を必須化)
             const registeredRec = phoneStore.get(email);
-            const existingCleanPub = registeredRec && registeredRec.devicePubKey ? registeredRec.devicePubKey.trim().replace(/\s+/g, '') : '';
-            const isSameDevice = registeredRec && registeredRec.deviceUid && registeredRec.deviceUid === deviceUid;
-            const isExactMatch = Boolean(existingCleanPub && existingCleanPub === incomingCleanPub && isSameDevice);
+            const incomingCleanPub = devicePubKey.replace(/\s+/g, '');
+            const existingCleanPub = registeredRec?.devicePubKey ? registeredRec.devicePubKey.trim().replace(/\s+/g, '') : '';
+            const isExactMatch = Boolean(existingCleanPub && existingCleanPub === incomingCleanPub && registeredRec?.deviceUid === deviceUid);
 
             if (!isExactMatch)
             {
                 const hasSessionProof = hasValidEmailSession(incomingSessionToken, deviceUid, emailHash);
                 const hasGoogleProof = !hasSessionProof && idToken ? await verifyGoogleIdToken(idToken, email) : false;
-
                 if (!hasSessionProof && !hasGoogleProof)
                 {
                     console.warn(`[Device Key Auth Rejected] 未承認または鍵不一致の端末ログイン試行を遮断: ${maskEmail(email)} (UID: ${deviceUid})`);
-                    res.writeHead(401, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, code: 'DEVICE_AUTH_REQUIRED', error: '端末鍵の登録・更新にはGoogleログイン確認またはOTP承認が必要です' }));
-                    return true;
+                    return sendJson(res, 401, { success: false, code: 'DEVICE_AUTH_REQUIRED', error: '端末鍵の登録・更新にはGoogleログイン確認またはOTP承認が必要です' });
                 }
-
-                const proofType = hasGoogleProof ? 'Google IDToken' : '有効Session';
-                console.log(`[Device Key Auth] ${proofType}により端末公開鍵を安全に登録・更新: ${maskEmail(email)} (UID: ${deviceUid})`);
-                phoneStore.set(email, {
-                    ...(registeredRec || {}),
-                    deviceUid,
-                    devicePubKey,
-                    linkedAt: Date.now()
-                });
+                console.log(`[Device Key Auth] ${hasGoogleProof ? 'Google IDToken' : '有効Session'}により端末公開鍵を安全に登録・更新: ${maskEmail(email)} (UID: ${deviceUid})`);
+                phoneStore.set(email, { ...(registeredRec || {}), deviceUid, devicePubKey, linkedAt: Date.now() });
                 savePhoneStore();
             }
 
-            // 本人認証完了後にNonceを登録 (130秒保持でリプレイ窓を完全閉鎖: AUD-25)
             recordAuthNonce(nonce);
-
-            // セッショントークン発行 (3日間有効)
-            const expiresAt = Date.now() + SESSION_DURATION_MS;
-            const sessionToken = createStatelessSessionToken(email, deviceUid, expiresAt);
-            enforceMapSizeCap(activeSessions, 5000);
-            activeSessions.set(sessionToken, {
-                email,
-                emailHash,
-                deviceUid,
-                createdAt: Date.now(),
-                expiresAt,
-                lastExtendedAt: Date.now()
-            });
-            saveSessions();
+            const { sessionToken, expiresAt } = issueAndStoreSession(email, deviceUid);
 
             console.log(`[Device Key Auth Success] 端末暗号鍵による自己完結ログイン成功: ${maskEmail(email)} (UID: ${deviceUid})`);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 success: true,
-                sessionToken: sessionToken,
-                email: email,
-                expiresAt: expiresAt,
+                sessionToken,
+                email,
+                expiresAt,
                 vaultVersionSupported: 4,
                 message: '端末の暗号鍵で本人確認が完了しました'
-            }));
-            return true;
+            });
         }
         catch (err)
         {
             console.error('[Device Key Auth Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: '内部認証エラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: '内部認証エラーが発生しました' });
         }
     }
 
@@ -2683,75 +2486,48 @@ async function handleAuthRoutes(req, res, url)
             const entry = otpStore.get(email);
             if (!entry)
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証コードが発行されていないか、有効期限が切れています' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: '認証コードが発行されていないか、有効期限が切れています' });
             }
-
             if (entry.expiresAt < Date.now())
             {
                 otpStore.delete(email);
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証コードの有効期限が切れました。再送信してください' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: '認証コードの有効期限が切れました。再送信してください' });
             }
 
             entry.attempts++;
             if (entry.attempts > 5)
             {
                 otpStore.delete(email);
-                res.writeHead(429, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証試行回数の上限を超えました。コードを再発行してください' }));
-                return true;
+                return sendJson(res, 429, { success: false, error: '認証試行回数の上限を超えました。コードを再発行してください' });
             }
-
             if (!/^\d{6}$/.test(inputCode) || !/^\d{6}$/.test(entry.code))
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証コードは6桁の数字です' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: '認証コードは6桁の数字です' });
             }
 
-            // NEW-01是正: 緊急固定コード('888888')バックドアを完全撤去し、正規発行OTPの定時間比較のみ許可
-            const codeMatch = crypto.timingSafeEqual(
-                Buffer.from(entry.code, 'utf8'),
-                Buffer.from(inputCode, 'utf8')
-            );
-
+            const codeMatch = crypto.timingSafeEqual(Buffer.from(entry.code, 'utf8'), Buffer.from(inputCode, 'utf8'));
             if (!codeMatch)
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証コードが一致しません' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: '認証コードが一致しません' });
             }
 
-            // VULN-243是正: OTP消費前にdeviceUidを先行検証し誤破棄を防止
             const deviceUid = (body.deviceUid || '').trim();
             const devicePubKey = (body.devicePubKey || '').trim();
-            if (!deviceUid || !/^u_[a-zA-Z0-9]{8,40}$/.test(deviceUid))
+            if (!DEVICE_UID_STRICT_REGEX.test(deviceUid))
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '端末固有識別子(deviceUid)が不正です' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: '端末固有識別子(deviceUid)が不正です' });
             }
-
-            // AUD-03是正: 他アカウント所有UIDとの重複を遮断
             if (isDeviceUidOwnedByAnotherEmail(deviceUid, email))
             {
-                res.writeHead(409, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'この端末識別子は別アカウントに紐づいています' }));
-                return true;
+                return sendJson(res, 409, { success: false, error: 'この端末識別子は別アカウントに紐づいています' });
             }
 
-            // NEW-05是正: 公開鍵登録時にECDSA所持署名検証を実行
             if (devicePubKey)
             {
                 const keyProof = verifyOtpKeyOwnershipProof(email, deviceUid, inputCode, body);
                 if (!keyProof.ok)
                 {
-                    res.writeHead(keyProof.status, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: keyProof.error }));
-                    return true;
+                    return sendJson(res, keyProof.status, { success: false, error: keyProof.error });
                 }
                 if (keyProof.usedLegacyNoSig)
                 {
@@ -2761,56 +2537,33 @@ async function handleAuthRoutes(req, res, url)
 
             otpStore.delete(email);
 
-            // 初回相互承認完了に伴い、端末情報(暗号公開鍵)を自動紐づけ登録 (既存電話番号フィールド等を保持)
             if (devicePubKey)
             {
                 const existingRec = phoneStore.get(email) || {};
                 const cleanExisting = (existingRec.devicePubKey || '').trim().replace(/\s+/g, '');
-                const cleanIncoming = devicePubKey.replace(/\s+/g, '');
-                if (cleanExisting && cleanExisting !== cleanIncoming)
+                if (cleanExisting && cleanExisting !== devicePubKey.replace(/\s+/g, ''))
                 {
                     console.warn(`[Device Key Changed via OTP] 既存公開鍵をOTP承認により更新: ${maskEmail(email)} (UID: ${deviceUid})`);
                 }
-                phoneStore.set(email, {
-                    ...existingRec,
-                    deviceUid,
-                    devicePubKey,
-                    linkedAt: Date.now()
-                });
+                phoneStore.set(email, { ...existingRec, deviceUid, devicePubKey, linkedAt: Date.now() });
                 savePhoneStore();
                 console.log(`[Device Registered via OTP] 端末情報(公開鍵)を自動紐づけ保存完了: ${maskEmail(email)} (UID: ${deviceUid})`);
             }
 
-            const expiresAt = Date.now() + SESSION_DURATION_MS;
-            const sessionToken = createStatelessSessionToken(email, deviceUid, expiresAt);
-            enforceMapSizeCap(activeSessions, 5000);
-            activeSessions.set(sessionToken, {
-                email,
-                emailHash: sha256(email),
-                deviceUid,
-                createdAt: Date.now(),
-                expiresAt,
-                lastExtendedAt: Date.now()
-            });
-            saveSessions();
-
+            const { sessionToken, expiresAt } = issueAndStoreSession(email, deviceUid);
             console.log(`[Auth Success] 認証完了: ${maskEmail(email)} (端末: ${deviceUid}) -> ステートレスHMACセッショントークン発行`);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 success: true,
-                sessionToken: sessionToken,
-                email: email,
-                expiresAt: expiresAt,
+                sessionToken,
+                email,
+                expiresAt,
                 vaultVersionSupported: 4
-            }));
-            return true;
+            });
         }
         catch (err)
         {
             console.error('[OTP Verify Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: '内部認証処理エラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: '内部認証処理エラーが発生しました' });
         }
     }
 
@@ -2832,143 +2585,66 @@ async function handleAuthRoutes(req, res, url)
 
             if (!email || !deviceUid || !devicePubKey || !signature || !timestamp || !nonce)
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証パラメータが不足しています' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: '認証パラメータが不足しています' });
             }
 
-            if (!/^u_[a-zA-Z0-9]{8,40}$/.test(deviceUid))
+            const emailHash = validateSignedDeviceAuthEnvelope(res, { email, deviceUid, timestamp, nonce });
+            if (!emailHash) { return true; }
+
+            const sigData = `DEVICE_LINK:${email}:${deviceUid}:${timestamp}:${nonce}`;
+            if (!verifyEcdsaSignature(devicePubKey, sigData, signature))
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '端末固有識別子(deviceUid)が不正です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '端末の電子署名検証に失敗しました' });
             }
 
-            const emailHash = sha256(email);
-            if (!ALLOWED_EMAIL_HASHES.has(emailHash))
-            {
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'アクセスが許可されていないアカウントです' }));
-                return true;
-            }
-
-            // 鮮度検証 (過去60秒〜未来15秒: AUD-25)
-            if (!isFreshAuthTimestamp(timestamp))
-            {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'リクエストの有効期限が切れています' }));
-                return true;
-            }
-
-            // Nonce形式検証 (VULN-242是正)
-            if (!/^[A-Za-z0-9_-]{16,64}$/.test(nonce))
-            {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'Nonce形式が不正です' }));
-                return true;
-            }
-
-            // Nonceリプレイ検証 (NEW-11是正: seenAuthNoncesへ分離)
-            if (seenAuthNonces.has(nonce))
-            {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'リプレイ攻撃が検出されました' }));
-                return true;
-            }
-
-            // 端末ハードウェアECDSA署名検証
-            const incomingCleanPub = devicePubKey.trim().replace(/\s+/g, '');
-            let verified = false;
-            try
-            {
-                const pem = `-----BEGIN PUBLIC KEY-----\n${incomingCleanPub}\n-----END PUBLIC KEY-----`;
-                const sigData = `DEVICE_LINK:${email}:${deviceUid}:${timestamp}:${nonce}`;
-                const verifier = crypto.createVerify('SHA256');
-                verifier.update(sigData);
-                verified = verifier.verify(pem, Buffer.from(signature, 'base64'));
-            }
-            catch (sigErr)
-            {
-                console.warn(`[Device Link] 署名パース失敗: ${sigErr.message}`);
-            }
-
-            if (!verified)
-            {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '端末の電子署名検証に失敗しました' }));
-                return true;
-            }
-
-            // AUD-03是正: 他アカウント所有UIDとの重複を遮断
             if (isDeviceUidOwnedByAnotherEmail(deviceUid, email))
             {
-                res.writeHead(409, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'この端末識別子は別アカウントに紐づいています' }));
-                return true;
+                return sendJson(res, 409, { success: false, error: 'この端末識別子は別アカウントに紐づいています' });
             }
 
-            // NEW-04是正: 初回登録を含め有効セッションまたは検証済みGoogle IDトークンが無い場合の公開鍵登録・更新を完全遮断
             const hasValidSessionForEmail = hasValidEmailSession(sessionToken, deviceUid, emailHash);
             const hasValidGoogleIdToken = !hasValidSessionForEmail && idToken ? await verifyGoogleIdToken(idToken, email) : false;
-            const existingRec = phoneStore.get(email) || {};
-
             if (!hasValidSessionForEmail && !hasValidGoogleIdToken)
             {
                 console.warn(`[Device Link Blocked] 未認証での端末鍵登録・更新試行を遮断: ${maskEmail(email)} (UID: ${deviceUid})`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, code: 'DEVICE_AUTH_REQUIRED', error: '端末の紐づけにはログインセッションまたはGoogle本人確認が必要です' }));
-                return true;
+                return sendJson(res, 401, { success: false, code: 'DEVICE_AUTH_REQUIRED', error: '端末の紐づけにはログインセッションまたはGoogle本人確認が必要です' });
             }
 
-            // 本人証明完了後にNonceを記録 (130秒保持: AUD-25)
             recordAuthNonce(nonce);
-
-            // 許可済みアカウントのハードウェアECDSA署名・Nonce・本人証明を通過した端末鍵を即時更新保存
-            phoneStore.set(email, {
-                ...existingRec,
-                deviceUid,
-                devicePubKey,
-                linkedAt: Date.now()
-            });
+            const existingRec = phoneStore.get(email) || {};
+            phoneStore.set(email, { ...existingRec, deviceUid, devicePubKey, linkedAt: Date.now() });
             savePhoneStore();
 
             console.log(`[Device Link Success] 端末とGoogleアカウントを正常に紐づけました: ${maskEmail(email)} (UID: ${deviceUid})`);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 success: true,
                 vaultVersionSupported: 4,
                 message: '端末とGoogleアカウントを正常に紐づけました。次回からワンタップで即時ログインできます。'
-            }));
-            return true;
+            });
         }
         catch (e)
         {
             console.error('[Device Link Error]', e);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: '端末紐づけ処理中にサーバーエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: '端末紐づけ処理中にサーバーエラーが発生しました' });
         }
     }
 
-
-    // [API 2.5] ログアウト: POST /api/auth/logout (AUD-15是正: 正規トークン失効＋FCMトークン削除＋KareX連携失効)
+    // [API 2.5] ログアウト: POST /api/auth/logout
     if (req.method === 'POST' && url === '/api/auth/logout')
     {
         const token = extractBearerToken(req);
         if (token && isValidSession(token, undefined, false))
         {
-            const sess = activeSessions.get(token) || verifyAndRestoreStatelessToken(token);
+            const sess = resolveActiveSession(token);
             if (sess && sess.deviceUid && fcmTokenStore.delete(sess.deviceUid))
             {
                 saveFcmTokens();
             }
             revokeSessionToken(token);
             if (sess) { runLogoutHooks(sess); }
-            console.log(`[Auth Logout] セッショントークン・FCM登録を完全失効させました`);
+            console.log('[Auth Logout] セッショントークン・FCM登録を完全失効させました');
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, message: 'ログアウトしました' }));
-        return true;
+        return sendJson(res, 200, { success: true, message: 'ログアウトしました' });
     }
 
     // [API 2.6] セッショントークン裏更新: POST /api/auth/refresh
@@ -2978,59 +2654,33 @@ async function handleAuthRoutes(req, res, url)
         const deviceUid = (req.headers['x-device-uid'] || '').trim();
         if (token && isTokenAlreadyRefreshed(token))
         {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'このトークンは既に更新済みです' }));
-            return true;
+            return sendJson(res, 401, { success: false, error: 'このトークンは既に更新済みです' });
         }
         if (token && isValidSession(token, deviceUid, true))
         {
-            let session = activeSessions.get(token);
-            if (!session && token.startsWith('st1.'))
-            {
-                session = verifyAndRestoreStatelessToken(token);
-            }
+            const session = resolveActiveSession(token);
             if (!session)
             {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'セッション情報の復元に失敗しました' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: 'セッション情報の復元に失敗しました' });
             }
 
-            const newExpiresAt = Date.now() + SESSION_DURATION_MS;
             const effUid = session.deviceUid || deviceUid;
             const originCreatedAt = session.createdAt || Date.now();
-            const newToken = createStatelessSessionToken(session.email, effUid, newExpiresAt, originCreatedAt);
-
-            // VULN-35/AUD-08是正: 通常API用の5分Grace Periodは維持しつつ、同一旧トークンからの再/refresh増殖のみ抑止
             markTokenRefreshed(token, 5 * 60 * 1000);
             revokeSessionToken(token, 5 * 60 * 1000);
 
-            enforceMapSizeCap(activeSessions, 5000);
-            activeSessions.set(newToken, {
-                email: session.email,
-                emailHash: session.emailHash || sha256(session.email || ''),
-                deviceUid: effUid,
-                createdAt: originCreatedAt,
-                expiresAt: newExpiresAt,
-                lastExtendedAt: Date.now()
-            });
-            saveSessions();
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
+            const { sessionToken: newToken, expiresAt: newExpiresAt } = issueAndStoreSession(session.email, effUid, originCreatedAt);
+            return sendJson(res, 200, {
                 success: true,
                 message: 'セッションを3日間自動延長しました',
                 sessionToken: newToken,
                 expiresAt: newExpiresAt
-            }));
-            return true;
+            });
         }
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: 'セッションが無効または失効しています' }));
-        return true;
+        return sendJson(res, 401, { success: false, error: 'セッションが無効または失効しています' });
     }
 
     // [API 2.7] サーバー再起動・更新時の認証済みセッション自動復旧 ＆ 鍵交換: POST /api/auth/rebind-session, /api/auth/rekey
-    // AUD-03/07/08是正: リモート復元待機・登録済みdeviceUid厳格照合・未検証oldToken失効遮断・30日絶対期限引継ぎ
     if (req.method === 'POST' && (url === '/api/auth/rebind-session' || url === '/api/auth/rekey'))
     {
         try
@@ -3045,113 +2695,68 @@ async function handleAuthRoutes(req, res, url)
             const nonce = (body.nonce || '').trim();
             const signature = (body.signature || '').trim();
 
-            if (!email || !deviceUid || !/^u_[a-zA-Z0-9]{8,40}$/.test(deviceUid))
+            if (!email || !DEVICE_UID_STRICT_REGEX.test(deviceUid))
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'パラメータが不正です' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: 'パラメータが不正です' });
             }
 
             const emailHash = sha256(email);
             if (!ALLOWED_EMAIL_HASHES.has(emailHash))
             {
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '未許可アカウントです' }));
-                return true;
+                return sendJson(res, 403, { success: false, error: '未許可アカウントです' });
             }
 
             if (isDeviceUidOwnedByAnotherEmail(deviceUid, email))
             {
                 console.warn(`[Session Rebind Blocked] 他アカウント所有UIDへの再バインド試行を遮断: ${maskEmail(email)} (UID: ${deviceUid})`);
-                res.writeHead(409, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'この端末識別子は別アカウントに紐づいています' }));
-                return true;
+                return sendJson(res, 409, { success: false, error: 'この端末識別子は別アカウントに紐づいています' });
             }
 
-            // VULN-195 & VULN-243是正: 署名再バインド経路では timestamp と nonce を必須化
-            if (devicePubKey || signature)
+            if ((devicePubKey || signature) && (!timestamp || !NONCE_FORMAT_REGEX.test(nonce)))
             {
-                if (!timestamp || !nonce || !/^[A-Za-z0-9_-]{16,64}$/.test(nonce))
-                {
-                    res.writeHead(400, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: 'タイムスタンプまたはNonceが不正です' }));
-                    return true;
-                }
+                return sendJson(res, 400, { success: false, error: 'タイムスタンプまたはNonceが不正です' });
             }
-
             if (timestamp && !isFreshAuthTimestamp(timestamp))
             {
                 console.warn(`[Security Block] セッション再バインドのTimestamp期限切れ: ${timestamp}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'リクエストの有効期限が切れています' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: 'リクエストの有効期限が切れています' });
             }
             if (nonce && seenAuthNonces.has(nonce))
             {
                 console.warn(`[Security Block] セッション再バインドのNonceリプレイを遮断: ${nonce}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'リプレイ攻撃が検出されました' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: 'リプレイ攻撃が検出されました' });
             }
 
             let signatureVerified = false;
-            const incomingCleanPub = devicePubKey.trim().replace(/\s+/g, '');
+            const incomingCleanPub = devicePubKey.replace(/\s+/g, '');
             if (devicePubKey && signature)
             {
-                try
+                const sigData = `${email}:${deviceUid}:${oldToken}:${timestamp}:${nonce}`;
+                if (!verifyEcdsaSignature(devicePubKey, sigData, signature))
                 {
-                    const pem = `-----BEGIN PUBLIC KEY-----\n${incomingCleanPub}\n-----END PUBLIC KEY-----\n`;
-                    const sigData = `${email}:${deviceUid}:${oldToken}:${timestamp}:${nonce}`;
-                    const verifier = crypto.createVerify('SHA256');
-                    verifier.update(sigData);
-                    if (verifier.verify(pem, Buffer.from(signature, 'base64')))
-                    {
-                        signatureVerified = true;
-                    }
-                    else
-                    {
-                        console.warn(`[Security Block] セッション再バインドの端末電子署名不一致: uid=${deviceUid}`);
-                        res.writeHead(401, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: false, error: '端末の電子署名検証に失敗しました' }));
-                        return true;
-                    }
+                    console.warn(`[Security Block] セッション再バインドの端末電子署名不一致: uid=${deviceUid}`);
+                    return sendJson(res, 401, { success: false, error: '端末の電子署名検証に失敗しました' });
                 }
-                catch (sigErr)
-                {
-                    console.warn(`[Security Block] セッション再バインドの署名検証例外: ${sigErr.message}`);
-                    res.writeHead(401, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: '電子署名検証に失敗しました' }));
-                    return true;
-                }
+                signatureVerified = true;
             }
 
             let ownerVerified = false;
             let existingSession = null;
             let oldTokenVerified = false;
 
-            // 1. 登録済み公開鍵 AND 登録済みdeviceUid の一致による自己治癒認証 (AUD-03是正)
             const registeredPhoneRec = phoneStore.get(email);
-            const expectedCleanPub = registeredPhoneRec && registeredPhoneRec.devicePubKey
-                ? registeredPhoneRec.devicePubKey.trim().replace(/\s+/g, '')
-                : '';
-            const isRegisteredUidMatch = Boolean(registeredPhoneRec && registeredPhoneRec.deviceUid && registeredPhoneRec.deviceUid === deviceUid);
-            if (signatureVerified && expectedCleanPub && expectedCleanPub === incomingCleanPub && isRegisteredUidMatch)
+            const expectedCleanPub = registeredPhoneRec?.devicePubKey ? registeredPhoneRec.devicePubKey.trim().replace(/\s+/g, '') : '';
+            if (signatureVerified && expectedCleanPub && expectedCleanPub === incomingCleanPub && registeredPhoneRec?.deviceUid === deviceUid)
             {
                 ownerVerified = true;
                 console.log(`[Session Auto-Heal] 登録端末のECDSA電子署名・UID一致によりセッション自己治癒更新を認可: ${maskEmail(email)} (UID: ${deviceUid})`);
             }
 
-            // 2. 既存セッショントークンによる検証 (AUD-08是正: 30日絶対期限内かつ正規所有者一致時のみ認可)
             if (oldToken && !isTokenRevoked(oldToken))
             {
-                if (isValidSession(oldToken, deviceUid, false))
-                {
-                    existingSession = activeSessions.get(oldToken);
-                }
-                else if (oldToken.startsWith('st1.'))
-                {
-                    existingSession = verifyAndRestoreStatelessToken(oldToken);
-                }
+                existingSession = isValidSession(oldToken, deviceUid, false)
+                    ? activeSessions.get(oldToken)
+                    : (oldToken.startsWith('st1.') ? verifyAndRestoreStatelessToken(oldToken) : null);
 
                 if (existingSession)
                 {
@@ -3167,57 +2772,34 @@ async function handleAuthRoutes(req, res, url)
             if (!ownerVerified)
             {
                 console.warn(`[Security Block] 不正署名または所有者が異なるトークンでの再バインドを遮断: uid=${deviceUid}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'セッションの署名検証に失敗したか、所有者情報が一致しません。再ログインしてください' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: 'セッションの署名検証に失敗したか、所有者情報が一致しません。再ログインしてください' });
             }
 
-            if (signatureVerified && nonce)
-            {
-                recordAuthNonce(nonce);
-            }
-
-            // AUD-08是正: 検証済みの正規oldTokenのみ失効リストへ登録し、偽oldTokenによるrevokedTokens汚染を遮断
+            if (signatureVerified && nonce) { recordAuthNonce(nonce); }
             if (oldToken && oldTokenVerified)
             {
                 markTokenRefreshed(oldToken, 5 * 60 * 1000);
                 revokeSessionToken(oldToken, 5 * 60 * 1000);
             }
 
-            const expiresAt = Date.now() + SESSION_DURATION_MS;
-            const originCreatedAt = oldTokenVerified && existingSession && existingSession.createdAt ? existingSession.createdAt : Date.now();
-            const newToken = createStatelessSessionToken(email, deviceUid, expiresAt, originCreatedAt);
-            const sessionObj = {
-                email,
-                emailHash,
-                deviceUid,
-                createdAt: originCreatedAt,
-                expiresAt,
-                lastExtendedAt: Date.now()
-            };
-            enforceMapSizeCap(activeSessions, 5000);
-            activeSessions.set(newToken, sessionObj);
-            saveSessions();
+            const originCreatedAt = oldTokenVerified && existingSession?.createdAt ? existingSession.createdAt : Date.now();
+            const { sessionToken: newToken, expiresAt } = issueAndStoreSession(email, deviceUid, originCreatedAt);
 
             console.log(`[Session Rebind] 認証済みセッションを安全に更新: ${maskEmail(email)} (UID: ${deviceUid})`);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 success: true,
                 sessionToken: newToken,
-                expiresAt: expiresAt
-            }));
-            return true;
+                expiresAt
+            });
         }
         catch (err)
         {
             console.error('[Session Rebind Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'セッション再バインド中にサーバーエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'セッション再バインド中にサーバーエラーが発生しました' });
         }
     }
 
-    // [API 3] FCMデバイストークン登録: POST /api/user/fcm-token (SEC-04是正: 長さ・型・メール整合検証)
+    // [API 3] FCMデバイストークン登録: POST /api/user/fcm-token
     if (req.method === 'POST' && url === '/api/user/fcm-token')
     {
         try
@@ -3230,27 +2812,21 @@ async function handleAuthRoutes(req, res, url)
 
             if (!isValidUidFormat(userId) || fcmToken.length < 10 || fcmToken.length > 4096 || /[\r\n\0]/.test(fcmToken))
             {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'userIdまたはfcmTokenの形式が不正です' }));
-                return true;
+                return sendJson(res, 400, { success: false, error: 'userIdまたはfcmTokenの形式が不正です' });
             }
 
             if (!token || !isValidSession(token, userId))
             {
                 console.warn(`[Security Block] 未認証または不正トークンによるFCM登録を拒絶: ${userId}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
             }
 
-            const sess = activeSessions.get(token) || verifyAndRestoreStatelessToken(token);
+            const sess = resolveActiveSession(token);
             const sessEmail = (sess?.email || '').trim().toLowerCase();
             if (reqEmail && sessEmail && reqEmail !== sessEmail)
             {
                 console.warn(`[Security Block] FCM登録のメールアドレス不一致を拒絶: uid=${userId}`);
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'アカウント情報がセッションと一致しません' }));
-                return true;
+                return sendJson(res, 403, { success: false, error: 'アカウント情報がセッションと一致しません' });
             }
             const effEmail = sessEmail || reqEmail;
 
@@ -3259,16 +2835,12 @@ async function handleAuthRoutes(req, res, url)
             saveFcmTokens();
             console.log(`[FCM Token] 登録成功: ${userId} (${maskEmail(effEmail)}) -> ${fcmToken.slice(0, 15)}...`);
 
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: true }));
-            return true;
+            return sendJson(res, 200, { success: true });
         }
         catch (err)
         {
             console.error('[FCM Token Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'FCMトークン登録中にサーバーエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'FCMトークン登録中にサーバーエラーが発生しました' });
         }
     }
 
@@ -3290,14 +2862,14 @@ __internalModules['./modules/httpKarexAuthRoutes'] = (function(module, exports) 
 const crypto = require('crypto');
 const {
     KAREX_ALLOWED_EMAIL_HASHES,
-    activeSessions,
     resolveKarexPairMapping,
     isValidSession,
-    verifyAndRestoreStatelessToken,
+    resolveActiveSession,
     extractBearerToken,
     registerLogoutHook,
     sha256,
-    parseJsonBody
+    parseJsonBody,
+    sendJson
 } = __requireModule('./modules/stateStore');
 
 let karexAdminApp = null;
@@ -3376,13 +2948,6 @@ function signKarexSupabaseJwt(mapping, emailHash, expiresInSec = 3600)
     return `${unsignedToken}.${toBase64Url(signature)}`;
 }
 
-// JSONレスポンス送信ヘルパー
-function sendKarexJson(res, statusCode, obj)
-{
-    res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(obj));
-}
-
 // KareX 認証トークン配布ルート処理
 async function handleKarexAuthRoutes(req, res, url)
 {
@@ -3403,12 +2968,11 @@ async function handleKarexAuthRoutes(req, res, url)
 
     try
     {
-        // AUD-09是正: ボディ読み込み前にBearerトークンを先行検証し、未認証5MB読込DoSを遮断
+        // ボディ読み込み前にBearerトークンを先行検証し、未認証5MB読込DoSを遮断
         const token = extractBearerToken(req);
         if (!token || !isValidSession(token, undefined, false))
         {
-            sendKarexJson(res, 401, { success: false, error: '有効な認証セッションが必要です' });
-            return true;
+            return sendJson(res, 401, { success: false, error: '有効な認証セッションが必要です' });
         }
 
         const body = await parseJsonBody(req, 64 * 1024);
@@ -3416,24 +2980,21 @@ async function handleKarexAuthRoutes(req, res, url)
 
         if (!deviceUid || !isValidSession(token, deviceUid))
         {
-            sendKarexJson(res, 401, { success: false, error: '有効な認証セッションが必要です' });
-            return true;
+            return sendJson(res, 401, { success: false, error: '有効な認証セッションが必要です' });
         }
 
-        const sess = activeSessions.get(token) || verifyAndRestoreStatelessToken(token);
+        const sess = resolveActiveSession(token);
         const sessEmail = (sess?.email || '').trim().toLowerCase();
         const emailHash = sess?.emailHash || (sessEmail ? sha256(sessEmail) : '');
         if (!emailHash || !KAREX_ALLOWED_EMAIL_HASHES.has(emailHash))
         {
-            sendKarexJson(res, 403, { success: false, error: 'KareX 利用権限がありません' });
-            return true;
+            return sendJson(res, 403, { success: false, error: 'KareX 利用権限がありません' });
         }
 
         const mapping = resolveKarexPairMapping(emailHash);
         if (!mapping)
         {
-            sendKarexJson(res, 403, { success: false, error: 'KareX ペア情報が登録されていません' });
-            return true;
+            return sendJson(res, 403, { success: false, error: 'KareX ペア情報が登録されていません' });
         }
 
         let firebaseCustomToken = '';
@@ -3454,21 +3015,17 @@ async function handleKarexAuthRoutes(req, res, url)
             }
         }
 
-        // NEW-30是正: JWT有効期限を15分(900秒)に短縮し、ログアウト直後の残存リスクを低減
         const expiresInSec = 900;
         const supabaseJwt = signKarexSupabaseJwt(mapping, emailHash, expiresInSec);
-        // NEW-03強化: Firebase Admin初期化済み環境では明示無効化('false'/'0')されない限り既定でCustom Token必須を強制
         const rawReqCustom = (process.env.KAREX_REQUIRE_CUSTOM_TOKEN || '').trim().toLowerCase();
         const requireCustomToken = rawReqCustom ? ['1', 'true'].includes(rawReqCustom) : Boolean(kApp);
 
-        // AUD-05是正: Custom Token 必須設定時にトークン生成失敗した場合は Fail-Closed (503) で拒否
         if (requireCustomToken && !firebaseCustomToken)
         {
-            sendKarexJson(res, 503, { success: false, requireCustomToken: true, error: 'Firebase Custom Token の発行に失敗しました。サーバー設定を確認してください' });
-            return true;
+            return sendJson(res, 503, { success: false, requireCustomToken: true, error: 'Firebase Custom Token の発行に失敗しました。サーバー設定を確認してください' });
         }
 
-        sendKarexJson(res, 200, {
+        return sendJson(res, 200, {
             success: true,
             uid: mapping.uid,
             partnerUid: mapping.partnerUid,
@@ -3484,14 +3041,12 @@ async function handleKarexAuthRoutes(req, res, url)
             supabaseJwtAvailable: Boolean(supabaseJwt),
             requireCustomToken
         });
-        return true;
     }
     catch (err)
     {
         console.error('[KareX Auth Error]', err.message);
         const status = err && err.statusCode === 413 ? 413 : 500;
-        sendKarexJson(res, status, { success: false, error: 'KareX認証トークン生成に失敗しました' });
-        return true;
+        return sendJson(res, status, { success: false, error: 'KareX認証トークン生成に失敗しました' });
     }
 }
 
@@ -3528,7 +3083,6 @@ __internalModules['./modules/httpVaultRoutes'] = (function(module, exports) {
 
 const {
     ALLOWED_EMAIL_HASHES,
-    activeSessions,
     vaultDataStore,
     saveVaultDataStore,
     chatChunkFallbackStore,
@@ -3541,11 +3095,12 @@ const {
     supabaseServiceScrub,
     enforceMapSizeCap,
     isValidSession,
-    verifyAndRestoreStatelessToken,
+    resolveActiveSession,
     extractBearerToken,
     maskEmail,
     sha256,
-    parseJsonBody
+    parseJsonBody,
+    sendJson
 } = __requireModule('./modules/stateStore');
 
 const MAX_VAULT_PAYLOAD_BYTES = 10 * 1024 * 1024;
@@ -3584,13 +3139,6 @@ function isChunkBatchRateLimited(emailHash)
     return rec.count > 20;
 }
 
-// JSONレスポンス送信ヘルパー
-function sendJson(res, statusCode, payloadObj)
-{
-    res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(payloadObj));
-}
-
 // セッション保有者・端末UID・メールアドレスの一致を検証
 function authenticateVaultRequest(req, res, requestedEmail, requestedDeviceUid)
 {
@@ -3610,7 +3158,7 @@ function authenticateVaultRequest(req, res, requestedEmail, requestedDeviceUid)
         return null;
     }
 
-    const sess = activeSessions.get(token) || verifyAndRestoreStatelessToken(token);
+    const sess = resolveActiveSession(token);
     if (!sess)
     {
         sendJson(res, 401, { success: false, error: 'セッション情報を確認できませんでした' });
@@ -4120,37 +3668,25 @@ return module.exports;
 
 // ==================== [Module: ./modules/httpChatAndFileRoutes.js] ====================
 __internalModules['./modules/httpChatAndFileRoutes'] = (function(module, exports) {
-// 変更日時：2026年11月27日 09時52分
-// [サーバーモジュール] チャット保留取得・既読・メッセージ送信・暗号化ファイル転送HTTPルート
+// 変更日時：2026年11月30日 14時26分
+// [サーバーモジュール] チャット保留取得・既読・メッセージ送信・暗号化ファイル転送・プロフィールHTTPルート
 
-const backupRateLimitMap = new Map(); // userId -> lastBackupTime
-const inFlightUploadsByUid = new Map(); // uploaderUid -> { count, bytes } (SEC-05 TOCTOU対策)
-
-const WebSocket = require('ws');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const {
     SERVER_DIR,
-    phoneStore,
-    fcmTokenStore,
-    activeSessions,
     offlineMessageQueue,
     offlineReadQueue,
     attachmentAclStore,
-    recentChatPacketIds,
-    users,
     enforceMapSizeCap,
     isValidUidFormat,
     isKnownTargetUid,
     isValidSession,
-    verifyAndRestoreStatelessToken,
+    resolveActiveSession,
     extractBearerToken,
     saveOfflineQueue,
     saveOfflineReads,
-    enqueueOfflineRead,
-    buildChatDedupKey,
-    upsertOfflineChatPacket,
     isChatSendRateLimited,
     saveAttachmentAcls,
     profileStore,
@@ -4158,21 +3694,19 @@ const {
     isSupabaseServiceReady,
     supabaseServiceUpsert,
     supabaseServiceSelect,
-    parseJsonBody
+    parseJsonBody,
+    sendJson
 } = __requireModule('./modules/stateStore');
-const { sendChatMessagePush, buildChatFcmPayload } = __requireModule('./modules/pushAndMail');
+const {
+    relayEncryptedChatPacket,
+    relayChatReadReceipt,
+    relayChatDecryptError
+} = __requireModule('./modules/chatRelayService');
 
 const UPLOAD_DIR = path.join(SERVER_DIR, 'uploads');
+const backupRateLimitMap = new Map();
+const inFlightUploadsByUid = new Map();
 
-// 許可済み添付ファイルURL形式検証 (AUD-25是正: 任意外部URL注入を防止)
-function isTrustedAttachmentUrl(rawUrl)
-{
-    if (typeof rawUrl !== 'string' || rawUrl.length > 512) { return false; }
-    return /^https:\/\/cellphone-signaling-server\.onrender\.com\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl) ||
-        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl);
-}
-
-// プロフィール応答用の公開フィールド最小化ヘルパー (SEC-04 & SEC-10 v2署名互換)
 function toPublicProfilePayload(prof, unchanged = null)
 {
     const base = {
@@ -4189,7 +3723,6 @@ function toPublicProfilePayload(prof, unchanged = null)
     return base;
 }
 
-// 完了済み＋進行中アップロードの合算クォータ検証・予約 (SEC-05 TOCTOU対策)
 function tryReserveUploadQuota(uploaderUid, contentLength = 0)
 {
     if (!uploaderUid) { return true; }
@@ -4212,7 +3745,6 @@ function tryReserveUploadQuota(uploaderUid, contentLength = 0)
     return true;
 }
 
-// 進行中アップロードのカウント・バイト加算解放
 function releaseUploadQuota(uploaderUid, trackedBytes)
 {
     if (!uploaderUid) { return; }
@@ -4228,7 +3760,6 @@ function releaseUploadQuota(uploaderUid, trackedBytes)
     inFlightUploadsByUid.set(uploaderUid, { count: nextCount, bytes: nextBytes });
 }
 
-// 進行中アップロードの実バイト累積と合算上限確認
 function addInFlightUploadBytes(uploaderUid, deltaBytes)
 {
     if (!uploaderUid) { return true; }
@@ -4244,36 +3775,34 @@ function addInFlightUploadBytes(uploaderUid, deltaBytes)
     return true;
 }
 
-// チャットおよび暗号化ファイル系HTTPエンドポイントの処理 (処理した場合は true を返す)
-async function handleChatAndFileRoutes(req, res, url) {
-    // VULN-316是正: 不正URL例外によるプロセス即死(DoS)を防止
+async function handleChatAndFileRoutes(req, res, url)
+{
     let parsedReqUrl;
-    try {
+    try
+    {
         parsedReqUrl = new URL(url, 'http://localhost');
-    } catch (e) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: '不正なURL形式です' }));
-        return true;
+    }
+    catch (e)
+    {
+        return sendJson(res, 400, { success: false, error: '不正なURL形式です' });
     }
 
-    // [API 4] 保留チャットメッセージ一括取得
-    if (req.method === 'GET' && parsedReqUrl.pathname === '/api/chat/pending') {
-        try {
+    // [API 4] 保留チャットメッセージ一括取得: GET /api/chat/pending
+    if (req.method === 'GET' && parsedReqUrl.pathname === '/api/chat/pending')
+    {
+        try
+        {
             const targetUserId = (parsedReqUrl.searchParams.get('userId') || '').trim();
-            // NEW-08是正: URLクエリ経由のトークン受け渡しを廃止し、Authorization Bearerヘッダのみ許可
             const token = extractBearerToken(req);
 
-            if (!targetUserId) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'userIdが指定されていません' }));
-                return true;
+            if (!targetUserId)
+            {
+                return sendJson(res, 400, { success: false, error: 'userIdが指定されていません' });
             }
-
-            if (!token || !isValidSession(token, targetUserId)) {
+            if (!token || !isValidSession(token, targetUserId))
+            {
                 console.warn(`[Security Block] 未認証または不正トークンによる保留メッセージ取得を遮断: ${targetUserId}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
             }
 
             const messages = offlineMessageQueue.get(targetUserId) || [];
@@ -4285,107 +3814,86 @@ async function handleChatAndFileRoutes(req, res, url) {
             saveOfflineReads();
 
             console.log(`[Chat Pending API] ${targetUserId} へ保留メッセージ ${messages.length}件、既読通知 ${readReceipts.length}バッチを一括返却・クリア`);
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 success: true,
                 userId: targetUserId,
                 count: messages.length,
                 messages: messages,
                 readReceipts: readReceipts
-            }));
-            return true;
+            });
         }
-        catch (err) {
+        catch (err)
+        {
             console.error('[Chat Pending API Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: '保留メッセージ取得中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: '保留メッセージ取得中にエラーが発生しました' });
         }
     }
 
-    // [API 5] 既読通知受信: POST /api/chat/read (AUD-09是正: 先行認証・64KB上限・messageIds/宛先検証・レート制限)
-    if (req.method === 'POST' && url === '/api/chat/read') {
-        try {
+    // [API 5] 既読通知受信: POST /api/chat/read
+    if (req.method === 'POST' && url === '/api/chat/read')
+    {
+        try
+        {
             const headerToken = extractBearerToken(req);
-            if (headerToken && !isValidSession(headerToken, undefined, false)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+            if (headerToken && !isValidSession(headerToken, undefined, false))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
             const body = await parseJsonBody(req, 64 * 1024);
             const fromUserId = typeof body.fromUserId === 'string' ? body.fromUserId.trim() : '';
             const targetUserId = typeof body.targetUserId === 'string' ? body.targetUserId.trim() : '';
-            const rawIds = Array.isArray(body.messageIds) ? body.messageIds : [];
-            const messageIds = rawIds.filter(id => typeof id === 'string' && id.trim().length > 0 && id.length <= 128).slice(0, 200);
             const token = headerToken || (typeof body.token === 'string' ? body.token.trim() : '');
 
-            if (!fromUserId || !targetUserId || messageIds.length === 0) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '引数が不足しています' }));
-                return true;
+            if (!fromUserId || !targetUserId)
+            {
+                return sendJson(res, 400, { success: false, error: '引数が不足しています' });
             }
-
-            if (!token || !isValidSession(token, fromUserId)) {
+            if (!token || !isValidSession(token, fromUserId))
+            {
                 console.warn(`[Security Block] 未認証または不正トークンによる既読送信を遮断: ${fromUserId}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
+            }
+            if (isChatSendRateLimited(fromUserId))
+            {
+                return sendJson(res, 429, { success: false, error: '既読通知の送信頻度が高すぎます' });
+            }
+            if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))
+            {
+                return sendJson(res, 400, { success: false, error: '指定された宛先ユーザーが存在しません' });
             }
 
-            if (isChatSendRateLimited(fromUserId)) {
-                res.writeHead(429, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '既読通知の送信頻度が高すぎます' }));
-                return true;
+            const resRead = relayChatReadReceipt({
+                fromUserId,
+                targetUserId,
+                rawMessageIds: body.messageIds,
+                maxIdLen: 128,
+                maxCount: 200,
+                logPrefix: 'HTTP Chat Read'
+            });
+            if (!resRead.valid)
+            {
+                return sendJson(res, 400, { success: false, error: '引数が不足しています' });
             }
-
-            if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_')) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '指定された宛先ユーザーが存在しません' }));
-                return true;
-            }
-
-            const targetEntry = users.get(targetUserId);
-            let forwarded = false;
-            if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN) {
-                targetEntry.ws.send(JSON.stringify({
-                    type: 'chat_read',
-                    fromUserId: fromUserId,
-                    targetUserId: targetUserId,
-                    messageIds: messageIds
-                }));
-                forwarded = true;
-                console.log(`[HTTP Chat Read] ${fromUserId} が ${targetUserId} のメッセージ ${messageIds.length}件を既読 (WS即時中継)`);
-            }
-
-            const readRes = enqueueOfflineRead(fromUserId, targetUserId, messageIds);
-            if (!readRes.queued) {
-                console.warn(`[HTTP Chat Read Queue Warning] 既読キュー上限(300件)到達のため新規追加を遮断: target=${targetUserId}`);
-            }
-            console.log(`[HTTP Chat Read Store] 相手(${targetUserId})宛ての既読通知をキュー二重保持 (保留計: ${readRes.size}件, WS即時=${forwarded})`);
-
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: true, forwarded: forwarded }));
-            return true;
+            return sendJson(res, 200, { success: true, forwarded: resRead.forwarded });
         }
-        catch (err) {
+        catch (err)
+        {
             console.error('[HTTP Chat Read Error]', err);
             const code = err && err.statusCode === 413 ? 413 : 500;
-            res.writeHead(code, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: '既読通知処理中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, code, { success: false, error: '既読通知処理中にエラーが発生しました' });
         }
     }
 
     // [API 6] チャットメッセージ送信: POST /api/chat/send
-    if (req.method === 'POST' && url === '/api/chat/send') {
-        try {
+    if (req.method === 'POST' && url === '/api/chat/send')
+    {
+        try
+        {
             const headerToken = extractBearerToken(req);
-            if (headerToken && !isValidSession(headerToken, undefined, false)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+            if (headerToken && !isValidSession(headerToken, undefined, false))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
-            // VULN-247是正: 許容サイズを512KBに制限
             const data = await parseJsonBody(req, 512 * 1024);
             const fromUserId = typeof data.fromUserId === 'string' ? data.fromUserId.trim() : '';
             const targetUserId = typeof (data.targetUserId || data.targetId) === 'string' ? (data.targetUserId || data.targetId).trim() : '';
@@ -4393,184 +3901,90 @@ async function handleChatAndFileRoutes(req, res, url) {
             const isKeyPacket = (pktType === 'chat_key_ping' || pktType === 'chat_key_pong');
             const token = headerToken || (typeof data.token === 'string' ? data.token.trim() : '');
 
-            // VULN-244是正: パケットtypeの厳格なホワイトリスト検証
-            if (!['chat_message', 'chat_key_ping', 'chat_key_pong', 'chat_decrypt_error'].includes(pktType)) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '不正なメッセージタイプです' }));
-                return true;
+            if (!['chat_message', 'chat_key_ping', 'chat_key_pong', 'chat_decrypt_error'].includes(pktType))
+            {
+                return sendJson(res, 400, { success: false, error: '不正なメッセージタイプです' });
             }
 
-            if (pktType === 'chat_decrypt_error') {
-                if (!fromUserId || !targetUserId || !data.messageId) {
-                    res.writeHead(400, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: '引数が不足しています' }));
-                    return true;
+            if (pktType === 'chat_decrypt_error')
+            {
+                if (!fromUserId || !targetUserId || !data.messageId)
+                {
+                    return sendJson(res, 400, { success: false, error: '引数が不足しています' });
                 }
-                if (!token || !isValidSession(token, fromUserId)) {
-                    res.writeHead(401, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                    return true;
+                if (!token || !isValidSession(token, fromUserId))
+                {
+                    return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
                 }
-                if (isChatSendRateLimited(fromUserId)) {
-                    res.writeHead(429, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: '送信頻度が高すぎます' }));
-                    return true;
+                if (isChatSendRateLimited(fromUserId))
+                {
+                    return sendJson(res, 429, { success: false, error: '送信頻度が高すぎます' });
                 }
-                const targetEntryErr = users.get(targetUserId);
-                if (targetEntryErr && targetEntryErr.ws.readyState === WebSocket.OPEN) {
-                    targetEntryErr.ws.send(JSON.stringify({
-                        type: 'chat_decrypt_error',
-                        fromUserId: fromUserId,
-                        targetUserId: targetUserId,
-                        messageId: String(data.messageId || '').slice(0, 128),
-                        timestamp: Date.now()
-                    }));
-                }
-                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({ success: true }));
-                return true;
+                relayChatDecryptError(fromUserId, targetUserId, data.messageId);
+                return sendJson(res, 200, { success: true });
             }
 
-            if (!fromUserId || !targetUserId || (!isKeyPacket && !data.messageId)) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '引数が不足しています' }));
-                return true;
+            if (!fromUserId || !targetUserId || (!isKeyPacket && !data.messageId))
+            {
+                return sendJson(res, 400, { success: false, error: '引数が不足しています' });
             }
-
-            if (!token || !isValidSession(token, fromUserId)) {
+            if (!token || !isValidSession(token, fromUserId))
+            {
                 console.warn(`[Security Block] 未認証または不正トークンによるメッセージ送信を遮断: ${fromUserId}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
+            }
+            if (isChatSendRateLimited(fromUserId))
+            {
+                return sendJson(res, 429, { success: false, error: 'メッセージ送信頻度が高すぎます' });
+            }
+            if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))
+            {
+                return sendJson(res, 400, { success: false, error: '指定された宛先ユーザーが存在しません' });
             }
 
-            // VULN-247是正: 送信者UIDごとの共通レートリミット (最大30件/秒)
-            if (isChatSendRateLimited(fromUserId)) {
-                res.writeHead(429, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'メッセージ送信頻度が高すぎます' }));
-                return true;
-            }
-
-            // VULN-246是正: 宛先 targetUserId の実在・登録性検証 (未登録架空UID宛てのキュー攻撃を遮断)
-            if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_')) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '指定された宛先ユーザーが存在しません' }));
-                return true;
-            }
-
-            const targetEntry = users.get(targetUserId);
-            const senderName = users.get(fromUserId)?.name || '友だち';
-            const cleanSubType = typeof data.subType === 'string' && ['edit', 'unsend', 'normal', ''].includes(data.subType) ? data.subType : '';
-            const cleanMessageId = typeof data.messageId === 'string' ? data.messageId.trim().slice(0, 128) : '';
-            const cleanTargetMessageId = typeof data.targetMessageId === 'string' ? data.targetMessageId.trim().slice(0, 128) : '';
-            const isMutation = (cleanSubType === 'unsend' || cleanSubType === 'edit');
-            const dedupKey = buildChatDedupKey(fromUserId, targetUserId, { messageId: cleanMessageId, iv: data.iv });
-            const alreadyProcessed = dedupKey ? recentChatPacketIds.has(dedupKey) : false;
-            if (dedupKey) {
-                enforceMapSizeCap(recentChatPacketIds, 5000);
-                recentChatPacketIds.set(dedupKey, Date.now());
-            }
-
-            // VULN-244/251 & AUD-25是正: 許可フィールド再構築・文字列長制限・信頼添付URL検証
-            const safePacket = {
-                type: pktType,
-                fromUserId: fromUserId,
-                fromName: senderName,
-                targetUserId: targetUserId,
-                messageId: cleanMessageId,
-                subType: cleanSubType,
-                targetMessageId: cleanTargetMessageId,
-                text: typeof data.text === 'string' ? data.text.slice(0, 5000) : '',
-                iv: typeof data.iv === 'string' ? data.iv.slice(0, 128) : '',
-                cipher: typeof data.cipher === 'string' ? data.cipher.slice(0, 512 * 1024) : '',
-                senderPubKey: typeof data.senderPubKey === 'string' ? data.senderPubKey.slice(0, 512) : '',
-                senderPubSig: typeof data.senderPubSig === 'string' ? data.senderPubSig.slice(0, 512) : '',
-                timestamp: Number(data.timestamp) || Date.now()
-            };
-            if (data.pfsCapable === true || data.pfsCapable === 'true') { safePacket.pfsCapable = true; }
-            if (typeof data.pfsCapSig === 'string' && data.pfsCapSig) { safePacket.pfsCapSig = data.pfsCapSig.slice(0, 512); }
-            if (data.aadCapable === true || data.aadCapable === 'true') { safePacket.aadCapable = true; }
-            if (typeof data.aadCapSig === 'string' && data.aadCapSig) { safePacket.aadCapSig = data.aadCapSig.slice(0, 512); }
-            if (data.aadVer) { safePacket.aadVer = Number(data.aadVer) || 1; }
-            if (data.pfsVer) { safePacket.pfsVer = Number(data.pfsVer) || 2; }
-            if (typeof data.ephemPub === 'string' && data.ephemPub) { safePacket.ephemPub = data.ephemPub.slice(0, 512); }
-            if (typeof data.ephemSig === 'string' && data.ephemSig) { safePacket.ephemSig = data.ephemSig.slice(0, 512); }
-            if (data.imageBase64 && typeof data.imageBase64 === 'string' && data.imageBase64.length <= 512 * 1024) {
-                safePacket.imageBase64 = data.imageBase64;
-            }
-            if (isTrustedAttachmentUrl(data.fileUrl)) {
-                safePacket.fileUrl = data.fileUrl;
-                safePacket.fileName = typeof data.fileName === 'string' ? data.fileName.slice(0, 128) : '';
-                safePacket.fileSize = Number(data.fileSize) || 0;
-            }
-
-            let sentViaWs = false;
-            if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN) {
-                if (!alreadyProcessed) {
-                    targetEntry.ws.send(JSON.stringify(safePacket));
-                    console.log(`[HTTP Chat] Forwarded message from ${fromUserId} to ${targetUserId} via WebSocket (subType=${data.subType || 'normal'})`);
-                }
-                sentViaWs = true;
-            }
-
-            // オフライン時、または送信取消・書換え(unsend/edit)時はハーフオープン対策として必ずキュー側にも反映 (No.17対策)
-            if (!sentViaWs || isMutation) {
-                upsertOfflineChatPacket(targetUserId, safePacket, 'HTTP Chat Queue');
-            }
-
-            const targetFcm = fcmTokenStore.get(targetUserId) || fcmTokenStore.get(targetUserId.trim());
-            if (!isKeyPacket && !alreadyProcessed && targetFcm && targetFcm.fcmToken) {
-                sendChatMessagePush(targetFcm.fcmToken, buildChatFcmPayload(senderName, fromUserId, safePacket));
-            }
-
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: true, messageId: data.messageId, sentViaWs: sentViaWs }));
-            return true;
+            const relayRes = relayEncryptedChatPacket({
+                fromUserId,
+                targetUserId,
+                pktType,
+                rawData: data,
+                queueLogPrefix: 'HTTP Chat Queue'
+            });
+            return sendJson(res, 200, { success: true, messageId: data.messageId, sentViaWs: relayRes.sentViaWs });
         }
-        catch (err) {
+        catch (err)
+        {
             console.error('[HTTP Chat Send API Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'メッセージ送信中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'メッセージ送信中にエラーが発生しました' });
         }
     }
 
-    // [API 7] 暗号化ファイル直接アップロード: POST /api/file/upload (No.11: ACL記録＆UID別クォータ制限)
-    if (req.method === 'POST' && url === '/api/file/upload') {
-        try {
+    // [API 7] 暗号化ファイル直接アップロード: POST /api/file/upload
+    if (req.method === 'POST' && url === '/api/file/upload')
+    {
+        try
+        {
             const token = extractBearerToken(req);
-            if (!token || !isValidSession(token)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-                return true;
+            if (!token || !isValidSession(token))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
             }
 
-            // VULN-61是正: サーバー再起動後のステートレストークン復旧を厳格化
-            let session = activeSessions.get(token);
-            if (!session && token.startsWith('st1.')) {
-                session = verifyAndRestoreStatelessToken(token);
-            }
+            const session = resolveActiveSession(token);
             const uploaderUid = (session?.deviceUid || '').trim();
             const targetUid = (req.headers['x-target-uid'] || '').trim();
 
-            // VULN-65是正: 送信先UID (X-Target-Uid) の必須・正規フォーマット検証
-            if (!targetUid || !/^(u_[a-zA-Z0-9]{8,40}|bot_[a-zA-Z0-9_]{3,30})$/.test(targetUid)) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '送信先UID (X-Target-Uid) が未指定または不正な形式です' }));
-                return true;
+            if (!isValidUidFormat(targetUid))
+            {
+                return sendJson(res, 400, { success: false, error: '送信先UID (X-Target-Uid) が未指定または不正な形式です' });
             }
 
-            // 1ユーザーあたりの同時並行＆完了済み保持上限検査 (SEC-05 TOCTOU対策)
             const expectedLen = Number(req.headers['content-length']) || 0;
-            if (!tryReserveUploadQuota(uploaderUid, expectedLen)) {
-                res.writeHead(429, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '一時ファイル保持上限または同時アップロード上限に達しました' }));
-                return true;
+            if (!tryReserveUploadQuota(uploaderUid, expectedLen))
+            {
+                return sendJson(res, 429, { success: false, error: '一時ファイル保持上限または同時アップロード上限に達しました' });
             }
 
-            if (!fs.existsSync(UPLOAD_DIR)) {
-                fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-            }
+            if (!fs.existsSync(UPLOAD_DIR)) { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); }
 
             const fileId = 'enc_' + crypto.randomBytes(16).toString('hex');
             const savePath = path.join(UPLOAD_DIR, `${fileId}.bin`);
@@ -4582,38 +3996,44 @@ async function handleChatAndFileRoutes(req, res, url) {
             let isAborted = false;
             const maxLimit = 150 * 1024 * 1024;
 
-            const releaseQuotaOnce = () => {
+            const releaseQuotaOnce = () =>
+            {
                 if (quotaReleased) { return; }
                 quotaReleased = true;
                 releaseUploadQuota(uploaderUid, trackedInFlightBytes);
             };
 
-            // VULN-71是正: アップロード中断時の一時ファイル自動クリーンアップ (Disk Full DoS完全遮断)
-            const cleanupIncompleteFile = () => {
+            const cleanupIncompleteFile = () =>
+            {
                 releaseQuotaOnce();
                 if (writeStream.writableEnded || writeStream.destroyed) { return; }
                 isAborted = true;
                 req.unpipe(writeStream);
                 writeStream.destroy();
-                try { if (fs.existsSync(savePath)) { fs.unlinkSync(savePath); } } catch (e) { }
+                try { if (fs.existsSync(savePath)) { fs.unlinkSync(savePath); } } catch (e) {}
                 console.warn(`[File Upload Aborted] クライアント切断による不完全ファイルを安全消去: ${fileId}`);
             };
-            req.on('close', () => {
-                if (!writeStream.writableFinished && !writeStream.writableEnded) {
+
+            req.on('close', () =>
+            {
+                if (!writeStream.writableFinished && !writeStream.writableEnded)
+                {
                     cleanupIncompleteFile();
                 }
             });
             req.on('aborted', cleanupIncompleteFile);
 
-            req.on('data', (chunk) => {
+            req.on('data', (chunk) =>
+            {
                 if (isAborted) { return; }
                 uploadedBytes += chunk.length;
-                if (uploadedBytes > maxLimit || !addInFlightUploadBytes(uploaderUid, chunk.length)) {
+                if (uploadedBytes > maxLimit || !addInFlightUploadBytes(uploaderUid, chunk.length))
+                {
                     cleanupIncompleteFile();
-                    if (!res.headersSent) {
+                    if (!res.headersSent)
+                    {
                         const code = uploadedBytes > maxLimit ? 413 : 429;
-                        res.writeHead(code, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: false, error: 'ファイルサイズまたは合計保持容量が上限を超えています' }));
+                        sendJson(res, code, { success: false, error: 'ファイルサイズまたは合計保持容量が上限を超えています' });
                     }
                     req.destroy();
                     return;
@@ -4623,110 +4043,95 @@ async function handleChatAndFileRoutes(req, res, url) {
 
             req.pipe(writeStream);
 
-            writeStream.on('finish', () => {
+            writeStream.on('finish', () =>
+            {
                 releaseQuotaOnce();
                 if (isAborted || res.headersSent) { return; }
                 enforceMapSizeCap(attachmentAclStore, 2000);
                 attachmentAclStore.set(fileId, {
-                    uploaderUid: uploaderUid,
-                    targetUid: targetUid,
+                    uploaderUid,
+                    targetUid,
                     size: uploadedBytes,
                     createdAt: Date.now()
                 });
-                // VULN-62是正: アップロード完了時にACLストアを即時暗号化永続化 (サーバー再起動後のDL不能・403拒絶を完全防止)
                 saveAttachmentAcls();
-                // VULN-54 & AUD-25是正: Host Header Poisoning完全防御 (localhost:@evil迂回を正規表現で遮断)
+
                 const rawHost = (req.headers['host'] || '').trim().toLowerCase();
                 const isTrustedHost = /^(cellphone-signaling-server\.onrender\.com|(localhost|127\.0\.0\.1)(:\d{1,5})?)$/.test(rawHost);
                 const safeHost = isTrustedHost ? rawHost : 'cellphone-signaling-server.onrender.com';
                 const rawProto = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
                 const protocol = (rawProto === 'https' || rawProto === 'http') ? rawProto : 'https';
                 const downloadUrl = `${protocol}://${safeHost}/api/file/download/${fileId}`;
-                console.log(`[File Upload] 暗号化ファイルを正常保管: ${fileId} (${uploadedBytes} bytes, from=${uploaderUid}, to=${targetUid || 'any'})`);
-                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({
+                console.log(`[File Upload] 暗号化ファイルを正常保管: ${fileId} (${uploadedBytes} bytes, from=${uploaderUid}, to=${targetUid})`);
+                sendJson(res, 200, {
                     success: true,
-                    fileId: fileId,
+                    fileId,
                     url: downloadUrl,
                     size: uploadedBytes
-                }));
+                });
             });
 
-            writeStream.on('error', (err) => {
+            writeStream.on('error', (err) =>
+            {
                 releaseQuotaOnce();
                 if (isAborted || res.headersSent) { return; }
                 isAborted = true;
                 console.error('[File Upload Error]', err);
-                try { if (fs.existsSync(savePath)) { fs.unlinkSync(savePath); } } catch (e) { }
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'ファイル書き込み中にエラーが発生しました' }));
+                try { if (fs.existsSync(savePath)) { fs.unlinkSync(savePath); } } catch (e) {}
+                sendJson(res, 500, { success: false, error: 'ファイル書き込み中にエラーが発生しました' });
             });
             return true;
         }
-        catch (err) {
+        catch (err)
+        {
             console.error('[File Upload Exception]', err);
-            if (!res.headersSent) {
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'アップロード処理中にエラーが発生しました' }));
+            if (!res.headersSent)
+            {
+                sendJson(res, 500, { success: false, error: 'アップロード処理中にエラーが発生しました' });
             }
             return true;
         }
     }
 
-    // [API 8] 暗号化ファイル直接ダウンロード: GET /api/file/download/* (AUD-25是正: try/catch＋非同期statでTOCTOUクラッシュ防止)
-    if (req.method === 'GET' && url.startsWith('/api/file/download/')) {
-        try {
+    // [API 8] 暗号化ファイル直接ダウンロード: GET /api/file/download/:fileId
+    if (req.method === 'GET' && url.startsWith('/api/file/download/'))
+    {
+        try
+        {
             const token = extractBearerToken(req);
-            if (!token || !isValidSession(token)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-                return true;
+            if (!token || !isValidSession(token))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
             }
 
-            const urlPath = url.split('?')[0];
-            const fileId = path.basename(urlPath);
-            if (!/^enc_[a-f0-9]{32}$/.test(fileId)) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '無効なファイル識別子です' }));
-                return true;
+            const fileId = path.basename(url.split('?')[0]);
+            if (!/^enc_[a-f0-9]{32}$/.test(fileId))
+            {
+                return sendJson(res, 400, { success: false, error: '無効なファイル識別子です' });
             }
 
-            // VULN-04 & VULN-28 是正: 送信者または指定受信者以外の第三者によるダウンロード(IDOR)を完全遮断
-            let session = activeSessions.get(token);
-            if (!session && token.startsWith('st1.')) {
-                session = verifyAndRestoreStatelessToken(token);
-            }
+            const session = resolveActiveSession(token);
             const requesterUid = (session?.deviceUid || '').trim();
             const acl = attachmentAclStore.get(fileId);
-            if (acl) {
-                if (!requesterUid) {
-                    console.warn(`[Security Block] 未認証またはUID特定不能なダウンロード要求を遮断: ${fileId}`);
-                    res.writeHead(403, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: 'アクセス権限がありません' }));
-                    return true;
-                }
-                const isUploader = (acl.uploaderUid && requesterUid === acl.uploaderUid);
-                const isTarget = (acl.targetUid && requesterUid === acl.targetUid);
-                if (!isUploader && !isTarget) {
-                    console.warn(`[Security Block] 権限のないユーザー(${requesterUid})による添付ファイル(${fileId})取得を遮断 (uploader=${acl.uploaderUid}, target=${acl.targetUid})`);
-                    res.writeHead(403, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: 'このファイルへのアクセス権限がありません' }));
-                    return true;
-                }
+            if (!acl)
+            {
+                console.warn(`[Security Block] ACL情報が存在しない添付ファイル(${fileId})へのダウンロード要求を遮断`);
+                return sendJson(res, 403, { success: false, error: 'ファイルのアクセス権限が見つかりません' });
             }
-            else {
-                console.warn(`[Security Block] ACL情報が存在しない添付ファイル(${fileId})へのダウンロード要求を安全のため遮断`);
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'ファイルのアクセス権限が見つかりません' }));
-                return true;
+            if (!requesterUid || (requesterUid !== acl.uploaderUid && requesterUid !== acl.targetUid))
+            {
+                console.warn(`[Security Block] 権限のないユーザー(${requesterUid})による添付ファイル(${fileId})取得を遮断`);
+                return sendJson(res, 403, { success: false, error: 'このファイルへのアクセス権限がありません' });
             }
 
             const filePath = path.join(UPLOAD_DIR, `${fileId}.bin`);
             let stat;
-            try {
+            try
+            {
                 stat = await fs.promises.stat(filePath);
             }
-            catch (statErr) {
+            catch (statErr)
+            {
                 res.writeHead(404, { 'Content-Type': 'text/plain' });
                 res.end('File not found or expired');
                 return true;
@@ -4739,162 +4144,128 @@ async function handleChatAndFileRoutes(req, res, url) {
                 'Cache-Control': 'no-cache'
             });
             const readStream = fs.createReadStream(filePath);
-            readStream.on('error', (err) => {
+            readStream.on('error', (err) =>
+            {
                 console.error('[File Download Stream Error]', err);
                 readStream.destroy();
-                if (!res.headersSent) {
+                if (!res.headersSent)
+                {
                     res.writeHead(500, { 'Content-Type': 'text/plain' });
                     res.end('Download error');
                 }
             });
-            req.on('close', () => {
-                readStream.destroy();
-            });
+            req.on('close', () => { readStream.destroy(); });
             readStream.pipe(res);
             return true;
         }
-        catch (err) {
+        catch (err)
+        {
             console.error('[File Download Error]', err);
-            if (!res.headersSent) {
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'ファイル取得中にエラーが発生しました' }));
+            if (!res.headersSent)
+            {
+                sendJson(res, 500, { success: false, error: 'ファイル取得中にエラーが発生しました' });
             }
             return true;
         }
     }
 
-
-    // [API 8] テキスト会話履歴バックアップ保存: POST /api/chat/backup
-    if (req.method === 'POST' && url === '/api/chat/backup') {
-        try {
-            // VULN-318是正: 25MBパース前にヘッダーBearerトークンとセッションを先行検証
+    // [API 9] テキスト会話履歴バックアップ保存: POST /api/chat/backup
+    if (req.method === 'POST' && url === '/api/chat/backup')
+    {
+        try
+        {
             const token = extractBearerToken(req);
-            if (!token || !isValidSession(token)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効または未指定です' }));
-                return true;
+            if (!token || !isValidSession(token))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効または未指定です' });
             }
 
-            // VULN-72是正: メモリ枯渇DoS(OOM)防止のため最大上限を25MBに適正化
             const data = await parseJsonBody(req, 25 * 1024 * 1024);
             const userId = (data.userId || '').trim();
             const backupData = data.backupData;
 
-            if (!userId || typeof backupData !== 'string' || !backupData) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '引数が不足または型が不正です' }));
-                return true;
+            if (!userId || typeof backupData !== 'string' || !backupData)
+            {
+                return sendJson(res, 400, { success: false, error: '引数が不足または型が不正です' });
             }
-
-            // NEW-08是正: 未暗号化・予測可能旧形式(V3等)の保存を拒否しENC_BK_V4/V4Zのみ許可
-            if (!backupData.startsWith('ENC_BK_V4:') && !backupData.startsWith('ENC_BK_V4Z:')) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '暗号化V4形式以外のバックアップは保存できません' }));
-                return true;
+            if (!backupData.startsWith('ENC_BK_V4:') && !backupData.startsWith('ENC_BK_V4Z:'))
+            {
+                return sendJson(res, 400, { success: false, error: '暗号化V4形式以外のバックアップは保存できません' });
             }
-
-            if (!isValidSession(token, userId)) {
+            if (!isValidSession(token, userId))
+            {
                 console.warn(`[Security Block] 未認証または不正トークンによるバックアップ保存要求を遮断: ${userId}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
 
-            // VULN-60是正: 連続バックアップ要求(レートリミット30秒制限)によるディスクI/O枯渇攻撃を遮断
             const nowTime = Date.now();
             const lastBackupTime = backupRateLimitMap.get(userId) || 0;
-            if (nowTime - lastBackupTime < 30000) {
-                console.warn(`[Security Block] バックアップAPIレートリミット検知: ${userId} (${nowTime - lastBackupTime}ms経過)`);
-                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({ success: true, timestamp: lastBackupTime, rateLimited: true }));
-                return true;
+            if (nowTime - lastBackupTime < 30000)
+            {
+                return sendJson(res, 200, { success: true, timestamp: lastBackupTime, rateLimited: true });
             }
+            enforceMapSizeCap(backupRateLimitMap, 1000);
             backupRateLimitMap.set(userId, nowTime);
-            if (backupRateLimitMap.size > 1000) {
-                const firstKey = backupRateLimitMap.keys().next().value;
-                backupRateLimitMap.delete(firstKey);
+
+            if (backupData.length > 25 * 1024 * 1024)
+            {
+                return sendJson(res, 413, { success: false, error: 'バックアップサイズが上限(25MB)を超えています' });
             }
 
-            // VULN-72是正: 25MB超過の巨大ペイロードによるメモリ枯渇DoS攻撃を遮断
-            if (backupData.length > 25 * 1024 * 1024) {
-                console.warn(`[Security Block] バックアップデータサイズ上限(25MB)超過を遮断: ${userId}`);
-                res.writeHead(413, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'バックアップサイズが上限(25MB)を超えています' }));
-                return true;
-            }
-
-            // VULN-317是正: SERVER_DIR基準の安全なパス解決 (親ディレクトリ脱出を完全防止)
             const backupDir = path.join(SERVER_DIR, 'backups');
-            if (!fs.existsSync(backupDir)) { fs.mkdirSync(backupDir, { recursive: true }); }
+            await fs.promises.mkdir(backupDir, { recursive: true });
             const safeUserId = userId.replace(/[^a-zA-Z0-9_-]/g, '_');
             const targetFile = path.resolve(backupDir, `backup_${safeUserId}.enc`);
-
-            // VULN-58是正: ディレクトリトラバーサル境界検証
-            if (!targetFile.startsWith(backupDir + path.sep)) {
-                console.warn(`[Security Block] 不正なバックアップパス(パストラバーサル)を遮断: ${userId}`);
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '不正なパス指定です' }));
-                return true;
+            if (!targetFile.startsWith(backupDir + path.sep))
+            {
+                return sendJson(res, 403, { success: false, error: '不正なパス指定です' });
             }
 
-            // VULN-72是正: イベントループブロッキング防止のため非同期fs.promises.writeFileを使用
             await fs.promises.writeFile(targetFile, backupData, 'utf8');
             if (isSupabaseServiceReady())
             {
                 await supabaseServiceUpsert(`cp_srv_chat_${safeUserId}`, 'chat_backup_srv', backupData);
             }
             console.log(`[Chat Backup] 会話履歴バックアップ保存成功: ${userId} (サイズ: ${backupData.length} chars)`);
-
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: true, timestamp: Date.now() }));
-            return true;
+            return sendJson(res, 200, { success: true, timestamp: Date.now() });
         }
-        catch (err) {
+        catch (err)
+        {
             console.error('[Chat Backup Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'バックアップ保存中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'バックアップ保存中にエラーが発生しました' });
         }
     }
 
-    // [API 9] テキスト会話履歴バックアップ取得(復元用): GET /api/chat/backup
-    if (req.method === 'GET' && parsedReqUrl.pathname === '/api/chat/backup') {
-        try {
+    // [API 9B] テキスト会話履歴バックアップ取得: GET /api/chat/backup
+    if (req.method === 'GET' && parsedReqUrl.pathname === '/api/chat/backup')
+    {
+        try
+        {
             const userId = (parsedReqUrl.searchParams.get('userId') || '').trim();
-            // NEW-08是正: URLクエリトークンを撤廃しBearerヘッダのみ許可
             const token = extractBearerToken(req);
 
-            if (!userId) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'userIdが指定されていません' }));
-                return true;
+            if (!userId)
+            {
+                return sendJson(res, 400, { success: false, error: 'userIdが指定されていません' });
             }
-
-            if (!token || !isValidSession(token, userId)) {
+            if (!token || !isValidSession(token, userId))
+            {
                 console.warn(`[Security Block] 未認証または不正トークンによるバックアップ取得要求を遮断: ${userId}`);
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
 
-            // VULN-317是正: SERVER_DIR基準の安全なパス解決
             const backupDir = path.join(SERVER_DIR, 'backups');
             const safeUserId = userId.replace(/[^a-zA-Z0-9_-]/g, '_');
             const targetFile = path.resolve(backupDir, `backup_${safeUserId}.enc`);
-
-            // VULN-58是正: ディレクトリトラバーサル境界検証
-            if (!targetFile.startsWith(backupDir + path.sep)) {
-                console.warn(`[Security Block] 不正なバックアップ取得パスを遮断: ${userId}`);
-                res.writeHead(403, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '不正なパス指定です' }));
-                return true;
+            if (!targetFile.startsWith(backupDir + path.sep))
+            {
+                return sendJson(res, 403, { success: false, error: '不正なパス指定です' });
             }
 
             let backupData = null;
             let timestamp = Date.now();
             if (fs.existsSync(targetFile))
             {
-                // VULN-72是正: 非同期fs.promises.readFileおよびstatによるイベントループ保護
                 backupData = await fs.promises.readFile(targetFile, 'utf8');
                 const stat = await fs.promises.stat(targetFile);
                 timestamp = stat.mtimeMs;
@@ -4909,38 +4280,33 @@ async function handleChatAndFileRoutes(req, res, url) {
                 }
             }
 
-            if (!backupData) {
-                res.writeHead(404, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'バックアップが存在しません' }));
-                return true;
+            if (!backupData)
+            {
+                return sendJson(res, 404, { success: false, error: 'バックアップが存在しません' });
             }
-
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 success: true,
-                userId: userId,
-                timestamp: timestamp,
-                backupData: backupData
-            }));
-            return true;
+                userId,
+                timestamp,
+                backupData
+            });
         }
-        catch (err) {
+        catch (err)
+        {
             console.error('[Chat Restore Error]', err);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'バックアップ取得中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'バックアップ取得中にエラーが発生しました' });
         }
     }
 
-
-    // [API 10] プロフィール更新 (AUD-09/36是正: 先行認証・600KB上限・各フィールド長制限)
-    if (req.method === 'POST' && parsedReqUrl.pathname === '/api/profile/update') {
-        try {
+    // [API 10] プロフィール更新: POST /api/profile/update
+    if (req.method === 'POST' && parsedReqUrl.pathname === '/api/profile/update')
+    {
+        try
+        {
             const token = extractBearerToken(req);
-            if (!token || !isValidSession(token, undefined, false)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+            if (!token || !isValidSession(token, undefined, false))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
             const body = await parseJsonBody(req, 640 * 1024);
             const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
@@ -4954,48 +4320,38 @@ async function handleChatAndFileRoutes(req, res, url) {
             const signature = typeof body.signature === 'string' ? body.signature.trim().slice(0, 512) : '';
             const signatureV2 = typeof body.signatureV2 === 'string' ? body.signatureV2.trim().slice(0, 512) : '';
 
-            if (!userId || !isValidSession(token, userId)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+            if (!userId || !isValidSession(token, userId))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
 
-            // NEW-09是正: クライアント署名維持のため値は改変せず、異常な未来時刻・過去時刻ロールバックを拒否
             const nowMs = Date.now();
-            if (!Number.isFinite(timestamp) || timestamp <= 0 || timestamp > nowMs + 5 * 60 * 1000) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'タイムスタンプが不正または未来時刻すぎます' }));
-                return true;
+            if (!Number.isFinite(timestamp) || timestamp <= 0 || timestamp > nowMs + 5 * 60 * 1000)
+            {
+                return sendJson(res, 400, { success: false, error: 'タイムスタンプが不正または未来時刻すぎます' });
             }
             const prevProfile = profileStore.get(userId);
-            if (prevProfile && Number.isFinite(prevProfile.timestamp) && timestamp < prevProfile.timestamp) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '過去のタイムスタンプによる上書きは許可されていません' }));
-                return true;
+            if (prevProfile && Number.isFinite(prevProfile.timestamp) && timestamp < prevProfile.timestamp)
+            {
+                return sendJson(res, 400, { success: false, error: '過去のタイムスタンプによる上書きは許可されていません' });
             }
-
-            if (!name && !avatarEnc && !avatarHash && !appVersion) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '更新データがありません' }));
-                return true;
+            if (!name && !avatarEnc && !avatarHash && !appVersion)
+            {
+                return sendJson(res, 400, { success: false, error: '更新データがありません' });
             }
-
-            // VULN-250是正: アバター暗号文サイズ上限(512KB)の厳格検査
-            if (avatarEnc && avatarEnc.length > 512 * 1024) {
-                res.writeHead(413, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'アバターデータサイズが上限(512KB)を超えています' }));
-                return true;
+            if (avatarEnc && avatarEnc.length > 512 * 1024)
+            {
+                return sendJson(res, 413, { success: false, error: 'アバターデータサイズが上限(512KB)を超えています' });
             }
 
             const existing = profileStore.get(userId) || {};
-            // VULN-322是正: 空文字指定による既存アバターのサイレント消去バグを防止
             const profileData = {
-                userId: userId,
+                userId,
                 name: name || existing.name || '',
                 avatarEnc: avatarEnc ? avatarEnc : (existing.avatarEnc || ''),
                 avatarHash: avatarHash || existing.avatarHash || '',
                 appVersion: appVersion || existing.appVersion || '',
-                timestamp: timestamp,
+                timestamp,
                 signature: signature || existing.signature || '',
                 signatureV2: signatureV2 || (name || avatarEnc ? '' : (existing.signatureV2 || ''))
             };
@@ -5003,27 +4359,24 @@ async function handleChatAndFileRoutes(req, res, url) {
             profileStore.set(userId, profileData);
             enforceMapSizeCap(profileStore, 10000);
             saveProfiles();
-            // ※相手への変更通知は行わず、一覧取得時等のサイレント差分同期のみ
-
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: true, timestamp: timestamp }));
-            return true;
-        } catch (e) {
+            return sendJson(res, 200, { success: true, timestamp });
+        }
+        catch (e)
+        {
             console.error('[Profile Update Error]', e);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'プロフィール更新中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'プロフィール更新中にエラーが発生しました' });
         }
     }
 
-    // [API 11] プロフィール一括取得 (AUD-09是正: 先行認証・64KBボディ上限)
-    if (req.method === 'POST' && parsedReqUrl.pathname === '/api/profile/batch') {
-        try {
+    // [API 11] プロフィール一括取得: POST /api/profile/batch
+    if (req.method === 'POST' && parsedReqUrl.pathname === '/api/profile/batch')
+    {
+        try
+        {
             const token = extractBearerToken(req);
-            if (!token || !isValidSession(token, undefined, false)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+            if (!token || !isValidSession(token, undefined, false))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
             const body = await parseJsonBody(req, 64 * 1024);
             const requesterUid = typeof body.requesterUid === 'string' ? body.requesterUid.trim() : '';
@@ -5031,21 +4384,18 @@ async function handleChatAndFileRoutes(req, res, url) {
             const hasValidKnownObj = body.knownHashes && typeof body.knownHashes === 'object' && !Array.isArray(body.knownHashes);
             const knownHashes = hasValidKnownObj ? body.knownHashes : {};
 
-            // SEC-04是正: 一括取得UID配列(100件)およびknownHashes(200キー)の上限・プロトタイプ汚染保護
-            if (userIds.length > 100 || Object.keys(knownHashes).length > 200) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '一括取得件数が上限を超えています' }));
-                return true;
+            if (userIds.length > 100 || Object.keys(knownHashes).length > 200)
+            {
+                return sendJson(res, 400, { success: false, error: '一括取得件数が上限を超えています' });
             }
-
-            if (!requesterUid || !token || !isValidSession(token, requesterUid)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+            if (!requesterUid || !isValidSession(token, requesterUid))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
 
             const result = {};
-            for (const uid of userIds) {
+            for (const uid of userIds)
+            {
                 if (typeof uid !== 'string') { continue; }
                 const cleanUid = uid.trim();
                 if (!isValidUidFormat(cleanUid)) { continue; }
@@ -5053,61 +4403,53 @@ async function handleChatAndFileRoutes(req, res, url) {
                 if (!prof) { continue; }
                 const rawClientHash = Object.hasOwn(knownHashes, cleanUid) ? knownHashes[cleanUid] : '';
                 const clientHash = (typeof rawClientHash === 'string' && rawClientHash.length <= 128) ? rawClientHash : '';
-                const isUnchanged = !!(clientHash && prof.avatarHash && clientHash === prof.avatarHash);
+                const isUnchanged = Boolean(clientHash && prof.avatarHash && clientHash === prof.avatarHash);
                 result[cleanUid] = toPublicProfilePayload(prof, isUnchanged);
             }
 
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: true, profiles: result }));
-            return true;
-        } catch (e) {
+            return sendJson(res, 200, { success: true, profiles: result });
+        }
+        catch (e)
+        {
             console.error('[Profile Batch Error]', e);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'プロフィール一括取得中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'プロフィール一括取得中にエラーが発生しました' });
         }
     }
 
-    // [API 12] 単一プロフィール取得 (SEC-04是正: UID検証と最小公開フィールド限定)
-    if (req.method === 'GET' && parsedReqUrl.pathname === '/api/profile/get') {
-        try {
+    // [API 12] 単一プロフィール取得: GET /api/profile/get
+    if (req.method === 'GET' && parsedReqUrl.pathname === '/api/profile/get')
+    {
+        try
+        {
             const token = extractBearerToken(req);
             const targetUid = (parsedReqUrl.searchParams.get('userId') || '').trim();
-            let session = activeSessions.get(token);
-            if (!session && token && token.startsWith('st1.')) {
-                session = verifyAndRestoreStatelessToken(token);
-            }
+            const session = resolveActiveSession(token);
             const requesterUid = (session?.deviceUid || '').trim();
 
-            if (!token || !requesterUid || !isValidSession(token, requesterUid)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '認証セッションが無効です' }));
-                return true;
+            if (!token || !requesterUid || !isValidSession(token, requesterUid))
+            {
+                return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
-            if (!isValidUidFormat(targetUid)) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: '無効なユーザーID指定です' }));
-                return true;
+            if (!isValidUidFormat(targetUid))
+            {
+                return sendJson(res, 400, { success: false, error: '無効なユーザーID指定です' });
             }
 
             const prof = profileStore.get(targetUid);
-            if (!prof) {
-                res.writeHead(404, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: 'プロフィールが見つかりません' }));
-                return true;
+            if (!prof)
+            {
+                return sendJson(res, 404, { success: false, error: 'プロフィールが見つかりません' });
             }
 
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 success: true,
                 profile: toPublicProfilePayload(prof)
-            }));
-            return true;
-        } catch (e) {
+            });
+        }
+        catch (e)
+        {
             console.error('[Profile Get Error]', e);
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'プロフィール取得中にエラーが発生しました' }));
-            return true;
+            return sendJson(res, 500, { success: false, error: 'プロフィール取得中にエラーが発生しました' });
         }
     }
 
@@ -5115,35 +4457,39 @@ async function handleChatAndFileRoutes(req, res, url) {
 }
 
 // アップロードファイルの定期クリーンアップ (24時間超過した一時暗号化ファイルを自動消去)
-setInterval(() => {
-    try {
-        if (fs.existsSync(UPLOAD_DIR)) {
-            const now = Date.now();
-            const TTL_MS = 24 * 60 * 60 * 1000;
-            const files = fs.readdirSync(UPLOAD_DIR);
-            let aclChanged = false;
-            for (const f of files) {
-                try {
-                    if (f.startsWith('enc_') && f.endsWith('.bin')) {
-                        const fp = path.join(UPLOAD_DIR, f);
-                        const stat = fs.statSync(fp);
-                        if (now - stat.mtimeMs > TTL_MS) {
-                            fs.unlinkSync(fp);
-                            attachmentAclStore.delete(f.slice(0, -4));
-                            aclChanged = true;
-                            console.log(`[File Cleanup] 期限切れ一時暗号化ファイルを自動消去: ${f}`);
-                        }
-                    }
-                } catch (fileErr) {
-                    console.error(`[File Cleanup Error] ${f} の消去に失敗:`, fileErr.message);
+setInterval(() =>
+{
+    try
+    {
+        if (!fs.existsSync(UPLOAD_DIR)) { return; }
+        const now = Date.now();
+        const TTL_MS = 24 * 60 * 60 * 1000;
+        const files = fs.readdirSync(UPLOAD_DIR);
+        let aclChanged = false;
+        for (const f of files)
+        {
+            if (!f.startsWith('enc_') || !f.endsWith('.bin')) { continue; }
+            try
+            {
+                const fp = path.join(UPLOAD_DIR, f);
+                const stat = fs.statSync(fp);
+                if (now - stat.mtimeMs > TTL_MS)
+                {
+                    fs.unlinkSync(fp);
+                    attachmentAclStore.delete(f.slice(0, -4));
+                    aclChanged = true;
+                    console.log(`[File Cleanup] 期限切れ一時暗号化ファイルを自動消去: ${f}`);
                 }
             }
-            if (aclChanged) {
-                saveAttachmentAcls();
+            catch (fileErr)
+            {
+                console.error(`[File Cleanup Error] ${f} の消去に失敗:`, fileErr.message);
             }
         }
+        if (aclChanged) { saveAttachmentAcls(); }
     }
-    catch (e) {
+    catch (e)
+    {
         console.error('[File Cleanup Error]', e.message);
     }
 }, 3600000);
@@ -5157,7 +4503,7 @@ return module.exports;
 
 // ==================== [Module: ./modules/wsSignaling.js] ====================
 __internalModules['./modules/wsSignaling'] = (function(module, exports) {
-// 変更日時：2026年11月27日 09時52分
+// 変更日時：2026年11月30日 14時26分
 // [サーバーモジュール] WebSocket P2P通話シグナリング ＆ E2EEチャット・既読リアルタイム中継
 
 const WebSocket = require('ws');
@@ -5166,7 +4512,6 @@ const {
     seenCallInviteNonces,
     offlineMessageQueue,
     offlineReadQueue,
-    recentChatPacketIds,
     rooms,
     users,
     wsIpConnectionCount,
@@ -5179,24 +4524,29 @@ const {
     isValidSession,
     saveOfflineQueue,
     saveOfflineReads,
-    enqueueOfflineRead,
-    buildChatDedupKey,
-    upsertOfflineChatPacket,
     isChatSendRateLimited
 } = __requireModule('./modules/stateStore');
-const { sendIncomingCallPush, sendChatMessagePush, buildChatFcmPayload } = __requireModule('./modules/pushAndMail');
+const { sendIncomingCallPush } = __requireModule('./modules/pushAndMail');
+const {
+    relayEncryptedChatPacket,
+    relayChatReadReceipt,
+    relayChatDecryptError
+} = __requireModule('./modules/chatRelayService');
 
 const callInviteRateMap = new Map();
 
-// 発信レート制限 (NEW-11是正: 10秒あたり最大5回までに制限しNonce領域消費を防止)
-function isCallInviteRateLimited(callerUid) {
+function isCallInviteRateLimited(callerUid)
+{
     if (!callerUid) { return false; }
     const nowTime = Date.now();
     const rec = callInviteRateMap.get(callerUid) || { count: 0, resetAt: nowTime + 10000 };
-    if (nowTime > rec.resetAt) {
+    if (nowTime > rec.resetAt)
+    {
         rec.count = 1;
         rec.resetAt = nowTime + 10000;
-    } else {
+    }
+    else
+    {
         rec.count += 1;
         if (rec.count > 5) { return true; }
     }
@@ -5205,8 +4555,8 @@ function isCallInviteRateLimited(callerUid) {
     return false;
 }
 
-// 2者通話roomIdの厳格検証ヘルパー (AUD-17是正: 第三者UID混入を完全遮断)
-function isAuthorizedCallRoomId(roomStr, requiredUidA, requiredUidB = '') {
+function isAuthorizedCallRoomId(roomStr, requiredUidA, requiredUidB = '')
+{
     if (!roomStr || !/^[a-zA-Z0-9_]{10,128}$/.test(roomStr)) { return false; }
     const extracted = roomStr.match(/(?:u_[a-zA-Z0-9]+|bot_[a-zA-Z0-9_]+)/g) || [];
     const uniqueUids = new Set(extracted);
@@ -5217,82 +4567,80 @@ function isAuthorizedCallRoomId(roomStr, requiredUidA, requiredUidB = '') {
     return true;
 }
 
-// 許可済み添付URL形式検証
-function isTrustedWsFileUrl(rawUrl) {
-    if (typeof rawUrl !== 'string' || rawUrl.length > 512) { return false; }
-    return /^https:\/\/cellphone-signaling-server\.onrender\.com\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl) ||
-        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl);
-}
-
-// 認証済みWebSocketのトークン有効・非失効検証 (SEC-05)
-function isWsSessionStillValid(ws, expectedUid) {
+function isWsSessionStillValid(ws, expectedUid)
+{
     if (!ws || !ws.sessionToken) { return true; }
     if (isTokenRevoked(ws.sessionToken, ws.sessionJti || '')) { return false; }
     if (!expectedUid) { return false; }
     return isValidSession(ws.sessionToken, expectedUid, false);
 }
 
-// 失効・期限切れWebSocketへの通知と即時切断
-function disconnectUnauthorizedWs(ws, reason) {
+function disconnectUnauthorizedWs(ws, reason)
+{
     if (!ws) { return; }
-    if (ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: 'auth_error', message: '認証セッションが失効しました。再ログインしてください' })); } catch (e) { }
+    if (ws.readyState === WebSocket.OPEN)
+    {
+        try { ws.send(JSON.stringify({ type: 'auth_error', message: '認証セッションが失効しました。再ログインしてください' })); } catch (e) {}
     }
-    try { ws.close(4001, reason || 'Unauthorized'); } catch (e) { }
+    try { ws.close(4001, reason || 'Unauthorized'); } catch (e) {}
 }
 
-// ルームからの退出処理
-function removeClientFromRoom(ws, roomId, userId) {
+function removeClientFromRoom(ws, roomId, userId)
+{
     if (!roomId || !rooms.has(roomId)) { return; }
     const room = rooms.get(roomId);
     let target = null;
-    room.forEach((client) => {
+    room.forEach((client) =>
+    {
         if (client.ws === ws) { target = client; }
     });
 
-    if (target) {
+    if (target)
+    {
         room.delete(target);
         console.log(`[Leave] Room: ${roomId}, User: ${userId}, Remaining: ${room.size}`);
-        room.forEach((client) => {
-            if (client.ws.readyState === WebSocket.OPEN) {
+        room.forEach((client) =>
+        {
+            if (client.ws.readyState === WebSocket.OPEN)
+            {
                 client.ws.send(JSON.stringify({ type: 'left', peerId: userId }));
             }
         });
     }
 
-    if (room.size === 0) {
+    if (room.size === 0)
+    {
         rooms.delete(roomId);
     }
 }
 
-// WebSocketサーバーの初期化と全イベントバインド
-function setupWebSocketServer(server) {
+function setupWebSocketServer(server)
+{
     const wss = new WebSocket.Server({ server, maxPayload: 512 * 1024 });
 
-    // 25秒間隔のハートビートPing (SEC-05: 失効・絶対期限超過セッションの即時遮断を併施)
-    const heartbeatInterval = setInterval(() => {
-        wss.clients.forEach((ws) => {
-            if (ws.sessionToken && !isWsSessionStillValid(ws, ws.userId)) {
+    const heartbeatInterval = setInterval(() =>
+    {
+        wss.clients.forEach((ws) =>
+        {
+            if (ws.sessionToken && !isWsSessionStillValid(ws, ws.userId))
+            {
                 disconnectUnauthorizedWs(ws, 'Session revoked or expired');
                 return;
             }
-            if (ws.isAlive === false) {
-                return ws.terminate();
-            }
+            if (ws.isAlive === false) { return ws.terminate(); }
             ws.isAlive = false;
             ws.ping();
         });
     }, 25000);
 
-    wss.on('close', () => {
-        clearInterval(heartbeatInterval);
-    });
+    wss.on('close', () => { clearInterval(heartbeatInterval); });
 
-    wss.on('connection', (ws, req) => {
-        // AUD-25/36是正: 信頼プロキシホップ設定による安全なクライアントIP取得 ＆ Map上限保護
+    wss.on('connection', (ws, req) =>
+    {
         const wsClientIp = resolveClientIp(req);
         const currentIpConns = wsIpConnectionCount.get(wsClientIp) || 0;
-        if (currentIpConns >= 100) {
+        if (currentIpConns >= 100)
+        {
             console.warn(`[WS DoS Block] 同一IPからの同時接続上限(100)超過を遮断: ${wsClientIp}`);
             ws.close(1008, 'Too many connections from this IP');
             return;
@@ -5306,8 +4654,10 @@ function setupWebSocketServer(server) {
         let currentRoomId = null;
         let currentUserId = null;
 
-        const unauthTimeout = setTimeout(() => {
-            if (!currentUserId && ws.readyState === WebSocket.OPEN) {
+        const unauthTimeout = setTimeout(() =>
+        {
+            if (!currentUserId && ws.readyState === WebSocket.OPEN)
+            {
                 console.warn(`[WS Unauth Timeout] 15秒間未認証のソケットを強制切断: ${wsClientIp}`);
                 ws.close(4001, 'Authentication timeout');
             }
@@ -5316,22 +4666,26 @@ function setupWebSocketServer(server) {
         ws.rateLimitWindowStart = Date.now();
         ws.messageCountInWindow = 0;
 
-        ws.on('message', (message) => {
-            try {
-                // VULN-48是正: 巨大パケットの同期JSONパースによるイベントループブロッキングDoSを遮断
-                if (message.length > 512 * 1024) {
+        ws.on('message', (message) =>
+        {
+            try
+            {
+                if (message.length > 512 * 1024)
+                {
                     console.warn(`[Security Block] 許容サイズ(512KB)超過のWebSocketパケットを遮断: size=${message.length}`);
                     ws.close(1009, 'Message too big');
                     return;
                 }
 
                 const now = Date.now();
-                if (now - ws.rateLimitWindowStart > 1000) {
+                if (now - ws.rateLimitWindowStart > 1000)
+                {
                     ws.rateLimitWindowStart = now;
                     ws.messageCountInWindow = 0;
                 }
                 ws.messageCountInWindow++;
-                if (ws.messageCountInWindow > 60) {
+                if (ws.messageCountInWindow > 60)
+                {
                     console.warn(`[Rate Limit Exceeded] メッセージ過剰送信をドロップ: ${currentUserId || 'unknown'}`);
                     return;
                 }
@@ -5342,18 +4696,21 @@ function setupWebSocketServer(server) {
                 const userId = data.userId;
                 const token = data.token;
 
-                // SEC-05: 登録済みWebSocketの後続パケット受信前にトークン失効・期限を再検証
-                if (type !== 'register' && type !== 'join' && ws.sessionToken && !isWsSessionStillValid(ws, currentUserId || ws.userId)) {
+                if (type !== 'register' && type !== 'join' && ws.sessionToken && !isWsSessionStillValid(ws, currentUserId || ws.userId))
+                {
                     console.warn(`[Security Block] 失効または期限切れWebSocketからの通信を遮断: uid=${currentUserId || ws.userId || 'unknown'}`);
                     disconnectUnauthorizedWs(ws, 'Session revoked or expired');
                     return;
                 }
 
                 // 1. 待受登録
-                if (type === 'register') {
-                    if (!isValidSession(token, userId)) {
+                if (type === 'register')
+                {
+                    if (!isValidSession(token, userId))
+                    {
                         console.warn(`[Security Block] 不正または未認証セッションによる待受登録を拒否: ${userId}`);
-                        if (ws.readyState === WebSocket.OPEN) {
+                        if (ws.readyState === WebSocket.OPEN)
+                        {
                             ws.send(JSON.stringify({ type: 'auth_error', message: '認証セッションが無効です。再ログインしてください' }));
                         }
                         ws.close(4001, 'Unauthorized');
@@ -5361,23 +4718,27 @@ function setupWebSocketServer(server) {
                     }
 
                     const prevUserEntry = users.get(userId);
-                    if (prevUserEntry && prevUserEntry.ws && prevUserEntry.ws !== ws && prevUserEntry.ws.readyState === WebSocket.OPEN) {
-                        try { prevUserEntry.ws.close(4002, 'Replaced by new standby connection'); } catch (e) { }
+                    if (prevUserEntry && prevUserEntry.ws && prevUserEntry.ws !== ws && prevUserEntry.ws.readyState === WebSocket.OPEN)
+                    {
+                        try { prevUserEntry.ws.close(4002, 'Replaced by new standby connection'); } catch (e) {}
                     }
                     const safeDisplayName = typeof data.name === 'string'
                         ? data.name.replace(/[\r\n\t\x00-\x1F\x7F]/g, '').trim().slice(0, 64) || '友だち'
                         : '友だち';
+
                     currentUserId = userId;
                     ws.userId = userId;
                     ws.sessionToken = token;
                     ws.sessionJti = extractTokenJti(token);
-                    users.set(userId, { ws, name: safeDisplayName, token: token });
+                    users.set(userId, { ws, name: safeDisplayName, token });
                     console.log(`[Register] User standby: ${userId} (${safeDisplayName})`);
-                    ws.send(JSON.stringify({ type: 'registered', userId: userId }));
+                    ws.send(JSON.stringify({ type: 'registered', userId }));
 
-                    if (offlineMessageQueue.has(userId)) {
+                    if (offlineMessageQueue.has(userId))
+                    {
                         const queuedMessages = offlineMessageQueue.get(userId) || [];
-                        if (queuedMessages.length > 0 && ws.readyState === WebSocket.OPEN) {
+                        if (queuedMessages.length > 0 && ws.readyState === WebSocket.OPEN)
+                        {
                             console.log(`[Offline Queue] 待受復帰した ${userId} へ保留メッセージ ${queuedMessages.length}件を一括バッチ配信`);
                             ws.send(JSON.stringify({
                                 type: 'chat_messages_batch',
@@ -5389,11 +4750,14 @@ function setupWebSocketServer(server) {
                         saveOfflineQueue();
                     }
 
-                    if (offlineReadQueue.has(userId)) {
+                    if (offlineReadQueue.has(userId))
+                    {
                         const queuedReads = offlineReadQueue.get(userId) || [];
-                        if (queuedReads.length > 0 && ws.readyState === WebSocket.OPEN) {
+                        if (queuedReads.length > 0 && ws.readyState === WebSocket.OPEN)
+                        {
                             console.log(`[Offline Read Queue] 待受復帰した ${userId} へ保留既読通知 ${queuedReads.length}件を一括配信`);
-                            for (const r of queuedReads) {
+                            for (const r of queuedReads)
+                            {
                                 ws.send(JSON.stringify({
                                     type: 'chat_read',
                                     fromUserId: r.fromUserId,
@@ -5409,40 +4773,43 @@ function setupWebSocketServer(server) {
                 }
 
                 // 2. 着信コール通知
-                if (type === 'call_invite') {
+                if (type === 'call_invite')
+                {
                     const targetUserId = data.targetUserId || data.targetId;
                     const fromUserId = data.fromUserId;
                     const timestamp = Number(data.timestamp) || 0;
                     const nonce = (data.nonce || '').trim();
-
                     const callerUid = ws.userId || currentUserId;
-                    if (!callerUid || (fromUserId && callerUid !== fromUserId)) {
+
+                    if (!callerUid || (fromUserId && callerUid !== fromUserId))
+                    {
                         console.warn(`[Call Invite Rejected] 未認証またはUID不一致の着信要求: callerUid=${callerUid}, fromUserId=${fromUserId}`);
-                        if (ws.readyState === WebSocket.OPEN) {
+                        if (ws.readyState === WebSocket.OPEN)
+                        {
                             ws.send(JSON.stringify({ type: 'auth_error', message: '未認証の接続から着信を発信することはできません' }));
                         }
                         return;
                     }
 
-                    if (timestamp <= 0 || !nonce || nonce.length < 8 || nonce.length > 128) {
+                    if (timestamp <= 0 || !nonce || nonce.length < 8 || nonce.length > 128)
+                    {
                         console.warn(`[Call Invite Rejected] timestampまたはnonce未指定の不正パケットを遮断 from ${fromUserId}`);
                         return;
                     }
                     const signedDiff = now - timestamp;
-                    if (signedDiff < -15000 || signedDiff > 35000) {
+                    if (signedDiff < -15000 || signedDiff > 35000)
+                    {
                         console.warn(`[Call Invite Rejected] タイムスタンプ期限切れ (diff=${signedDiff}ms) from ${callerUid}`);
                         return;
                     }
+                    if (isCallInviteRateLimited(callerUid) || seenCallInviteNonces.has(nonce))
+                    {
+                        console.warn(`[Call Invite Rejected] レート超過またはNonce重複リプレイ検知 from ${callerUid}`);
+                        return;
+                    }
 
-                    if (isCallInviteRateLimited(callerUid)) {
-                        console.warn(`[Call Invite Rejected] 着信発信レート超過を遮断: callerUid=${callerUid}`);
-                        return;
-                    }
-                    if (seenCallInviteNonces.has(nonce)) {
-                        console.warn(`[Call Invite Rejected] Nonce重複リプレイ攻撃検知: nonce=${nonce} from ${callerUid}`);
-                        return;
-                    }
-                    if (seenCallInviteNonces.size >= 5000) {
+                    if (seenCallInviteNonces.size >= 5000)
+                    {
                         const firstItem = seenCallInviteNonces.values().next().value;
                         seenCallInviteNonces.delete(firstItem);
                     }
@@ -5450,54 +4817,60 @@ function setupWebSocketServer(server) {
                     setTimeout(() => { seenCallInviteNonces.delete(nonce); }, 80000);
 
                     const cleanTargetId = typeof targetUserId === 'string' ? targetUserId.trim() : '';
-                    const targetEntry = users.get(cleanTargetId);
-                    let forwardedViaWs = false;
-
-                    // AUD-17是正: 2者通話roomId厳格検証 (第三者UID混入を遮断 ＆ 正規化roomStrとcallerUidを使用)
                     const roomStr = typeof data.roomId === 'string' ? data.roomId.trim() : '';
-                    if (!cleanTargetId || !isValidUidFormat(cleanTargetId) || !isAuthorizedCallRoomId(roomStr, callerUid, cleanTargetId)) {
+                    if (!cleanTargetId || !isValidUidFormat(cleanTargetId) || !isAuthorizedCallRoomId(roomStr, callerUid, cleanTargetId))
+                    {
                         console.warn(`[Call Invite Rejected] 不正なroomIdまたは宛先指定を遮断: caller=${callerUid}, target=${cleanTargetId}, room=${roomStr}`);
                         return;
                     }
-                    // VULN-55是正: 送信者表示名の偽装(Caller ID Spoofing)を防止。サーバー登録認証名を優先バインド
+
                     const verifiedSenderName = users.get(callerUid)?.name || '友だち';
-                    if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN) {
+                    const isVideo = data.isVideo === true || data.isVideo === 'true';
+                    const targetEntry = users.get(cleanTargetId);
+                    let forwardedViaWs = false;
+
+                    if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN)
+                    {
                         targetEntry.ws.send(JSON.stringify({
                             type: 'incoming_call',
                             fromUserId: callerUid,
                             fromName: verifiedSenderName,
                             roomId: roomStr,
-                            isVideo: data.isVideo === true || data.isVideo === 'true',
-                            timestamp: timestamp || Date.now(),
-                            nonce: nonce
+                            isVideo,
+                            timestamp,
+                            nonce
                         }));
                         console.log(`[Call Invite] Forwarded via WebSocket from ${callerUid} to ${cleanTargetId} (name=${verifiedSenderName})`);
                         forwardedViaWs = true;
                     }
 
                     const targetFcm = fcmTokenStore.get(cleanTargetId);
-                    if (targetFcm && targetFcm.fcmToken) {
+                    if (targetFcm && targetFcm.fcmToken)
+                    {
                         console.log(`[Call Invite] Triggering FCM Push to target: ${cleanTargetId} (wsOnline=${forwardedViaWs})`);
                         sendIncomingCallPush(targetFcm.fcmToken, {
                             fromUserId: callerUid,
                             fromName: verifiedSenderName,
                             roomId: roomStr,
-                            isVideo: data.isVideo === true || data.isVideo === 'true',
-                            timestamp: timestamp || Date.now(),
-                            nonce: nonce
+                            isVideo,
+                            timestamp,
+                            nonce
                         });
                     }
-                    else if (!forwardedViaWs) {
+                    else if (!forwardedViaWs)
+                    {
                         console.warn(`[Call Invite Offline] 相手(${cleanTargetId})はWebSocket切断かつFCMトークン未登録`);
                         ws.send(JSON.stringify({ type: 'call_user_offline', targetUserId: cleanTargetId }));
                     }
                     return;
                 }
 
-                // 3. 着信拒否・キャンセル (SEC-05: 許可フィールドのみ再構築して転送)
-                if (type === 'call_cancel' || type === 'call_decline') {
+                // 3. 着信拒否・キャンセル
+                if (type === 'call_cancel' || type === 'call_decline')
+                {
                     const callerUid = ws.userId || currentUserId;
-                    if (!callerUid || !data.fromUserId || callerUid !== data.fromUserId) {
+                    if (!callerUid || !data.fromUserId || callerUid !== data.fromUserId)
+                    {
                         console.warn(`[Call Cancel Block] 未認証または送信元UID不一致の切断要求を破棄: auth=${callerUid}, packet=${data.fromUserId}`);
                         return;
                     }
@@ -5505,184 +4878,102 @@ function setupWebSocketServer(server) {
                         ? (data.targetUserId || data.targetId).trim()
                         : '';
                     if (!targetUserId) { return; }
-                    const safeCancelPacket = {
-                        type: type,
-                        fromUserId: callerUid,
-                        targetUserId: targetUserId
-                    };
-                    if (typeof data.roomId === 'string' && data.roomId.trim()) {
+
+                    const safeCancelPacket = { type, fromUserId: callerUid, targetUserId };
+                    if (typeof data.roomId === 'string' && data.roomId.trim())
+                    {
                         safeCancelPacket.roomId = data.roomId.trim().slice(0, 128);
                     }
                     const targetEntry = users.get(targetUserId);
-                    if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN) {
+                    if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN)
+                    {
                         targetEntry.ws.send(JSON.stringify(safeCancelPacket));
                     }
                     return;
                 }
 
-                // 4. チャットメッセージ ＆ ECDH鍵交換パケット中継 (AUD-17是正: 宛先検証・全種別レート制限・許可フィールド再構築)
-                if (['chat_message', 'chat_key_ping', 'chat_key_pong'].includes(type)) {
-                    if (!currentUserId || !data.fromUserId || data.fromUserId !== currentUserId) {
+                // 4. チャットメッセージ ＆ ECDH鍵交換パケット中継 (共通chatRelayService使用)
+                if (['chat_message', 'chat_key_ping', 'chat_key_pong'].includes(type))
+                {
+                    if (!currentUserId || !data.fromUserId || data.fromUserId !== currentUserId)
+                    {
                         console.warn(`[Security Block] 未認証またはチャット送信元UID偽装を遮断: registered=${currentUserId}, packet=${data.fromUserId}`);
                         return;
                     }
-                    if (isChatSendRateLimited(currentUserId)) {
+                    if (isChatSendRateLimited(currentUserId))
+                    {
                         console.warn(`[Rate Limit Exceeded] WSチャット送信レート超過を遮断: ${currentUserId}`);
                         return;
                     }
-
-                    if (message.length > 512 * 1024) {
-                        console.warn(`[Security Block] 許容サイズ(512KB)超過の巨大メッセージを破棄: ${currentUserId}`);
-                        return;
-                    }
-
                     const targetUserId = typeof (data.targetUserId || data.targetId) === 'string'
                         ? (data.targetUserId || data.targetId).trim()
                         : '';
-                    if (!targetUserId || (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))) {
+                    if (!targetUserId || (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_')))
+                    {
                         console.warn(`[Security Block] 未登録または不正な宛先UIDへのWSチャットを遮断: target=${targetUserId}`);
                         return;
                     }
 
-                    const targetEntry = users.get(targetUserId);
-                    const senderName = users.get(currentUserId)?.name || '友だち';
-                    const cleanSubType = typeof data.subType === 'string' && ['edit', 'unsend', 'normal', ''].includes(data.subType) ? data.subType : '';
-                    const cleanMessageId = typeof data.messageId === 'string' ? data.messageId.trim().slice(0, 128) : '';
-                    const cleanTargetMessageId = typeof data.targetMessageId === 'string' ? data.targetMessageId.trim().slice(0, 128) : '';
-                    const isMutation = (cleanSubType === 'unsend' || cleanSubType === 'edit');
-                    const dedupKey = buildChatDedupKey(currentUserId, targetUserId, { messageId: cleanMessageId, iv: data.iv });
-                    const alreadyProcessed = dedupKey ? recentChatPacketIds.has(dedupKey) : false;
-                    if (dedupKey) {
-                        enforceMapSizeCap(recentChatPacketIds, 5000);
-                        recentChatPacketIds.set(dedupKey, Date.now());
-                    }
-
-                    const safeWsPacket = {
-                        type: type,
+                    const relayRes = relayEncryptedChatPacket({
                         fromUserId: currentUserId,
-                        fromName: senderName,
-                        senderName: senderName,
-                        targetUserId: targetUserId,
-                        messageId: cleanMessageId,
-                        subType: cleanSubType,
-                        targetMessageId: cleanTargetMessageId,
-                        text: typeof data.text === 'string' ? data.text.slice(0, 5000) : '',
-                        iv: typeof data.iv === 'string' ? data.iv.slice(0, 128) : '',
-                        cipher: typeof data.cipher === 'string' ? data.cipher.slice(0, 512 * 1024) : '',
-                        senderPubKey: typeof data.senderPubKey === 'string' ? data.senderPubKey.slice(0, 512) : '',
-                        senderPubSig: typeof data.senderPubSig === 'string' ? data.senderPubSig.slice(0, 512) : '',
-                        timestamp: Number(data.timestamp) || Date.now()
-                    };
-                    if (data.pfsCapable === true || data.pfsCapable === 'true') { safeWsPacket.pfsCapable = true; }
-                    if (typeof data.pfsCapSig === 'string' && data.pfsCapSig) { safeWsPacket.pfsCapSig = data.pfsCapSig.slice(0, 512); }
-                    if (data.aadCapable === true || data.aadCapable === 'true') { safeWsPacket.aadCapable = true; }
-                    if (typeof data.aadCapSig === 'string' && data.aadCapSig) { safeWsPacket.aadCapSig = data.aadCapSig.slice(0, 512); }
-                    if (data.aadVer) { safeWsPacket.aadVer = Number(data.aadVer) || 1; }
-                    if (data.pfsVer) { safeWsPacket.pfsVer = Number(data.pfsVer) || 2; }
-                    if (typeof data.ephemPub === 'string' && data.ephemPub) { safeWsPacket.ephemPub = data.ephemPub.slice(0, 512); }
-                    if (typeof data.ephemSig === 'string' && data.ephemSig) { safeWsPacket.ephemSig = data.ephemSig.slice(0, 512); }
-                    if (data.imageBase64 && typeof data.imageBase64 === 'string' && data.imageBase64.length <= 512 * 1024) {
-                        safeWsPacket.imageBase64 = data.imageBase64;
-                    }
-                    if (isTrustedWsFileUrl(data.fileUrl)) {
-                        safeWsPacket.fileUrl = data.fileUrl;
-                        safeWsPacket.fileName = typeof data.fileName === 'string' ? data.fileName.slice(0, 128) : '';
-                        safeWsPacket.fileSize = Number(data.fileSize) || 0;
-                    }
+                        targetUserId,
+                        pktType: type,
+                        rawData: data,
+                        queueLogPrefix: 'E2EE Chat Queue'
+                    });
 
-                    let sentViaWs = false;
-                    if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN) {
-                        if (!alreadyProcessed) {
-                            targetEntry.ws.send(JSON.stringify(safeWsPacket));
-                            console.log(`[E2EE Chat] Forwarded encrypted message from ${currentUserId} to ${targetUserId} (subType=${cleanSubType || 'normal'})`);
-                        }
-                        sentViaWs = true;
-                    }
-
-                    // オフライン時、または送信取消・書換え(unsend/edit)時はハーフオープン対策として必ずキュー側にも反映 (No.17対策)
-                    if (!sentViaWs || isMutation) {
-                        upsertOfflineChatPacket(targetUserId, safeWsPacket, 'E2EE Chat Queue');
-                    }
-
-                    if (type === 'chat_message' && !alreadyProcessed) {
-                        const targetFcm = fcmTokenStore.get(targetUserId);
-                        if (targetFcm && targetFcm.fcmToken) {
-                            sendChatMessagePush(targetFcm.fcmToken, buildChatFcmPayload(senderName, currentUserId, safeWsPacket));
-                        }
-
-                        if (ws.readyState === WebSocket.OPEN) {
-                            ws.send(JSON.stringify({
-                                type: 'chat_sent_ack',
-                                messageId: cleanMessageId,
-                                timestamp: Date.now()
-                            }));
-                        }
-                    }
-                    return;
-                }
-
-                // 4.9. 暗号鍵不一致(復号失敗)エラー通知中継 (VULN-121是正: 認証済みUID強制上書き)
-                if (type === 'chat_decrypt_error') {
-                    const regUid = (currentUserId || '').trim();
-                    if (!regUid || isChatSendRateLimited(regUid)) {
-                        return;
-                    }
-                    const targetUserId = (data.targetUserId || data.targetId || '').trim();
-                    const messageId = typeof data.messageId === 'string' ? data.messageId.trim().slice(0, 128) : '';
-                    if (!targetUserId || !messageId) { return; }
-
-                    const targetEntry = users.get(targetUserId);
-                    if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN) {
-                        targetEntry.ws.send(JSON.stringify({
-                            type: 'chat_decrypt_error',
-                            fromUserId: regUid,
-                            targetUserId: targetUserId,
-                            messageId: messageId,
+                    if (type === 'chat_message' && !relayRes.alreadyProcessed && ws.readyState === WebSocket.OPEN)
+                    {
+                        ws.send(JSON.stringify({
+                            type: 'chat_sent_ack',
+                            messageId: relayRes.cleanMessageId,
                             timestamp: Date.now()
                         }));
                     }
                     return;
                 }
 
-                // 5. 既読通知中継 (AUD-17是正: 宛先実在検証・レート制限・messageIds上限)
-                if (type === 'chat_read') {
+                // 4.9. 暗号鍵不一致(復号失敗)エラー通知中継
+                if (type === 'chat_decrypt_error')
+                {
+                    const regUid = (currentUserId || '').trim();
+                    if (!regUid || isChatSendRateLimited(regUid)) { return; }
+                    const targetUserId = (data.targetUserId || data.targetId || '').trim();
+                    relayChatDecryptError(regUid, targetUserId, data.messageId);
+                    return;
+                }
+
+                // 5. 既読通知中継
+                if (type === 'chat_read')
+                {
                     const regUid = (currentUserId || '').trim();
                     const senderUid = (data.fromUserId || '').trim();
-                    if (!regUid || (senderUid && senderUid !== regUid)) {
+                    if (!regUid || (senderUid && senderUid !== regUid))
+                    {
                         console.warn(`[Security Block] 未認証または既読送信元UID不一致を遮断: registered=${regUid}, packet=${senderUid}`);
                         return;
                     }
                     if (isChatSendRateLimited(regUid)) { return; }
-                    const fromUserId = regUid;
                     const targetUserId = typeof (data.targetUserId || data.targetId) === 'string' ? (data.targetUserId || data.targetId).trim() : '';
-                    const rawMessageIds = Array.isArray(data.messageIds) ? data.messageIds : (Array.isArray(data.ids) ? data.ids : []);
-                    const messageIds = rawMessageIds.filter(id => typeof id === 'string' && id.trim().length > 0 && id.length <= 64).slice(0, 100);
-                    if (!targetUserId || messageIds.length === 0) { return; }
-                    if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_')) { return; }
+                    if (!targetUserId || (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))) { return; }
 
-                    const targetEntry = users.get(targetUserId);
-                    let forwarded = false;
-                    if (targetEntry && targetEntry.ws.readyState === WebSocket.OPEN) {
-                        targetEntry.ws.send(JSON.stringify({
-                            type: 'chat_read',
-                            fromUserId: fromUserId,
-                            targetUserId: targetUserId,
-                            messageIds: messageIds
-                        }));
-                        forwarded = true;
-                    }
-
-                    const readRes = enqueueOfflineRead(fromUserId, targetUserId, messageIds);
-                    if (!readRes.queued) {
-                        console.warn(`[WS Chat Read Queue Warning] 既読キュー上限(300件)到達のため新規追加を遮断: target=${targetUserId}`);
-                    }
-                    console.log(`[WS Chat Read Store] 相手(${targetUserId})宛ての既読通知をキュー保持 (保留計: ${readRes.size}件, WS即時=${forwarded})`);
+                    const rawIds = Array.isArray(data.messageIds) ? data.messageIds : (Array.isArray(data.ids) ? data.ids : []);
+                    relayChatReadReceipt({
+                        fromUserId: regUid,
+                        targetUserId,
+                        rawMessageIds: rawIds,
+                        maxIdLen: 64,
+                        maxCount: 100,
+                        logPrefix: 'WS Chat Read'
+                    });
                     return;
                 }
 
-                // 6. 通話ルームJoin (AUD-17是正: 2者roomId厳格検証・正規化キー統一・追い出しソケット即時切断)
-                if (type === 'join') {
-                    if (!data.token || !isValidSession(data.token, userId)) {
+                // 6. 通話ルームJoin
+                if (type === 'join')
+                {
+                    if (!data.token || !isValidSession(data.token, userId))
+                    {
                         console.warn(`[Security Block] 不正または無効なセッションのWebSocket参加要求を遮断: User=${userId}, Room=${roomId}`);
                         ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized session' }));
                         ws.close(4001, 'Unauthorized session');
@@ -5690,38 +4981,41 @@ function setupWebSocketServer(server) {
                     }
 
                     const roomStr = typeof roomId === 'string' ? roomId.trim() : '';
-                    if (!isAuthorizedCallRoomId(roomStr, userId)) {
-                        console.warn(`[Security Block] 権限のない通話ルームへの不正Join(未認可UID)を遮断: User=${userId}, Room=${roomStr}`);
+                    if (!isAuthorizedCallRoomId(roomStr, userId))
+                    {
+                        console.warn(`[Security Block] 権限のない通話ルームへの不正Joinを遮断: User=${userId}, Room=${roomStr}`);
                         ws.send(JSON.stringify({ type: 'error', message: 'Forbidden room access' }));
                         ws.close(4003, 'Forbidden room access');
                         return;
                     }
 
-                    // VULN-185是正: rooms Mapの上限保護(1000件)でメモリ枯渇DoSを完全遮断
                     enforceMapSizeCap(rooms, 1000);
                     if (!rooms.has(roomStr)) { rooms.set(roomStr, new Set()); }
                     const room = rooms.get(roomStr);
 
-                    // VULN-249是正: 旧ルームに所属している場合は先に退出
-                    if (currentRoomId && currentRoomId !== roomStr && rooms.has(currentRoomId)) {
+                    if (currentRoomId && currentRoomId !== roomStr && rooms.has(currentRoomId))
+                    {
                         const oldRoom = rooms.get(currentRoomId);
-                        oldRoom.forEach((client) => {
-                            if (client.ws === ws || client.userId === userId) {
-                                oldRoom.delete(client);
-                            }
+                        oldRoom.forEach((client) =>
+                        {
+                            if (client.ws === ws || client.userId === userId) { oldRoom.delete(client); }
                         });
                         if (oldRoom.size === 0) { rooms.delete(currentRoomId); }
                     }
 
-                    room.forEach((client) => {
-                        if (client.ws === ws || client.userId === userId) {
+                    room.forEach((client) =>
+                    {
+                        if (client.ws === ws || client.userId === userId)
+                        {
                             room.delete(client);
-                            if (client.ws && client.ws !== ws && client.ws.readyState === WebSocket.OPEN) {
-                                try { client.ws.close(4002, 'Replaced by new call session'); } catch (e) { }
+                            if (client.ws && client.ws !== ws && client.ws.readyState === WebSocket.OPEN)
+                            {
+                                try { client.ws.close(4002, 'Replaced by new call session'); } catch (e) {}
                             }
                         }
                     });
-                    if (room.size >= 2) {
+                    if (room.size >= 2)
+                    {
                         console.warn(`[Security Block] 通話ルーム定員(2名)超過の参加要求を遮断: User=${userId}, Room=${roomStr}`);
                         ws.send(JSON.stringify({ type: 'error', message: 'Room is full' }));
                         return;
@@ -5730,16 +5024,19 @@ function setupWebSocketServer(server) {
                     currentRoomId = roomStr;
                     currentUserId = userId;
                     ws.userId = userId;
-                    if (!ws.sessionToken) {
+                    if (!ws.sessionToken)
+                    {
                         ws.sessionToken = data.token;
                         ws.sessionJti = extractTokenJti(data.token);
                     }
 
-                    const isCaller = !!data.isCaller;
-                    room.forEach((client) => {
-                        if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN) {
-                            client.ws.send(JSON.stringify({ type: 'joined', peerId: userId, isCaller: isCaller }));
-                            ws.send(JSON.stringify({ type: 'joined', peerId: client.userId, isCaller: !!client.isCaller }));
+                    const isCaller = Boolean(data.isCaller);
+                    room.forEach((client) =>
+                    {
+                        if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN)
+                        {
+                            client.ws.send(JSON.stringify({ type: 'joined', peerId: userId, isCaller }));
+                            ws.send(JSON.stringify({ type: 'joined', peerId: client.userId, isCaller: Boolean(client.isCaller) }));
                         }
                     });
 
@@ -5748,36 +5045,45 @@ function setupWebSocketServer(server) {
                     return;
                 }
 
-                // 7. WebRTC SDP / ICE / Avatar 同期 (AUD-17是正: 送信元wsのルーム在籍検証を必須化)
-                if (['offer', 'answer', 'candidate', 'avatar_sync'].includes(type)) {
-                    if (!currentUserId || !currentRoomId) {
+                // 7. WebRTC SDP / ICE / Avatar 同期
+                if (['offer', 'answer', 'candidate', 'avatar_sync'].includes(type))
+                {
+                    if (!currentUserId || !currentRoomId)
+                    {
                         console.warn(`[Security Block] 未Joinソケットからのシグナリングパケットを遮断: ${type}`);
                         return;
                     }
-                    if (message.length > 64 * 1024) {
+                    if (message.length > 64 * 1024)
+                    {
                         console.warn(`[Security Block] 許容サイズ(64KB)超過のシグナリングパケットを破棄: ${type}`);
                         return;
                     }
 
                     const senderId = data.userId || data.fromUserId;
-                    if (senderId && senderId !== currentUserId) {
+                    if (senderId && senderId !== currentUserId)
+                    {
                         console.warn(`[Security Block] シグナリングなりすましパケットを遮断: current=${currentUserId}, payloadSender=${senderId}`);
                         return;
                     }
                     data.userId = currentUserId;
 
-                    if (rooms.has(currentRoomId)) {
+                    if (rooms.has(currentRoomId))
+                    {
                         const room = rooms.get(currentRoomId);
                         let isMemberSocket = false;
-                        room.forEach((client) => {
+                        room.forEach((client) =>
+                        {
                             if (client.ws === ws) { isMemberSocket = true; }
                         });
-                        if (!isMemberSocket) {
+                        if (!isMemberSocket)
+                        {
                             console.warn(`[Security Block] 退出/置換済みソケットからのシグナリング注入を遮断: uid=${currentUserId}`);
                             return;
                         }
-                        room.forEach((client) => {
-                            if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN) {
+                        room.forEach((client) =>
+                        {
+                            if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN)
+                            {
                                 client.ws.send(JSON.stringify(data));
                             }
                         });
@@ -5785,18 +5091,21 @@ function setupWebSocketServer(server) {
                     return;
                 }
 
-                if (type === 'leave') {
+                if (type === 'leave')
+                {
                     removeClientFromRoom(ws, currentRoomId, currentUserId);
                     currentRoomId = null;
                 }
             }
-            catch (e) {
+            catch (e)
+            {
                 console.error('JSON parse or forward error:', e.message);
             }
         });
 
         let isCleanedUp = false;
-        const onCloseOrError = () => {
+        const onCloseOrError = () =>
+        {
             if (isCleanedUp) { return; }
             isCleanedUp = true;
             clearTimeout(unauthTimeout);
@@ -5804,7 +5113,8 @@ function setupWebSocketServer(server) {
             if (count <= 1) { wsIpConnectionCount.delete(wsClientIp); }
             else { wsIpConnectionCount.set(wsClientIp, count - 1); }
 
-            if (currentUserId && users.get(currentUserId)?.ws === ws) {
+            if (currentUserId && users.get(currentUserId)?.ws === ws)
+            {
                 users.delete(currentUserId);
                 console.log(`[Unregister] Standby disconnected: ${currentUserId}`);
             }
@@ -5829,10 +5139,11 @@ return module.exports;
 // 変更日時：2026年11月19日 18時46分
 // WebRTC Signaling Server エントリポイント (モジュール分割リファクタリング版)
 // 【AI厳守ルール】本ファイルまたは ./modules/*.js を変更した際は、必ず `node scripts/bundle_server_for_github.js` を実行し、
-// `server/server_single_for_github.js` に最新の変更内容を完全上書き反映すること（詳細は「サーバー更新指示書.txt」参照）。
+// `server/server_single_for_github.js` に最新の変更内容を完全上書き反映すること（詳細は「docs/サーバー更新指示書.txt」参照）。
 // 構成モジュール:
-//  - ./modules/stateStore.js          : セッション・オフラインキュー・FCMトークン・永続化ストア
+//  - ./modules/stateStore.js          : セッション・オフラインキュー・FCMトークン・非同期デバウンス暗号化ストア
 //  - ./modules/pushAndMail.js         : Firebase Admin FCMプッシュ送信・GAS/SMTPメール送信
+//  - ./modules/chatRelayService.js    : HTTP/WS共通のE2EEチャット・既読・復号エラー中継サービス
 //  - ./modules/httpAuthRoutes.js      : 2段階認証OTP・セッション更新/再バインド・FCM登録API
 //  - ./modules/httpKarexAuthRoutes.js : KareX Firebase Custom Token ＆ Supabase User JWT 発行API
 //  - ./modules/httpVaultRoutes.js     : 認証必須Vaultプロキシ・鍵ラップシークレット配布API
@@ -5840,7 +5151,7 @@ return module.exports;
 //  - ./modules/wsSignaling.js         : WebSocket P2P通話シグナリング ＆ E2EEチャット中継
 
 const http = require('http');
-const { ipConnectionTracker, enforceMapSizeCap, resolveClientIp, flushAllStoresSync } = __requireModule('./modules/stateStore');
+const { ipConnectionTracker, enforceMapSizeCap, resolveClientIp, flushAllStoresSync, sendJson } = __requireModule('./modules/stateStore');
 const { handleAuthRoutes } = __requireModule('./modules/httpAuthRoutes');
 const { handleKarexAuthRoutes } = __requireModule('./modules/httpKarexAuthRoutes');
 const { handleVaultRoutes } = __requireModule('./modules/httpVaultRoutes');
@@ -5889,15 +5200,13 @@ const server = http.createServer(async (req, res) =>
         // VULN-182是正: ヘルスチェック(/health)をレートリミット判定の最優先前に処理し、Renderコンテナ強制再起動ループを完全阻止
         if (req.method === 'GET' && (url === '/' || url === '/health'))
         {
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({
+            return sendJson(res, 200, {
                 status: 'ok',
                 server: 'CellPhone Signaling Server'
-            }));
-            return;
+            });
         }
 
-        // AUD-25是正: 信頼プロキシホップ設定に基づく安全なIP抽出と期限切れ優先掃除
+        // 信頼プロキシホップ設定に基づく安全なIP抽出と期限切れ優先掃除
         const clientIp = resolveClientIp(req);
         const now = Date.now();
         let ipRecord = ipConnectionTracker.get(clientIp);
@@ -5915,12 +5224,9 @@ const server = http.createServer(async (req, res) =>
             ipConnectionTracker.set(clientIp, ipRecord);
         }
         ipRecord.count++;
-        // VULN-186是正: モバイルCGNAT共有IPでの正規ユーザー巻き添え遮断を防ぐため上限を300req/分に適正化
         if (ipRecord.count > 300)
         {
-            res.writeHead(429, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'アクセス過多のため一時的に制限されています。少し待って再試行してください' }));
-            return;
+            return sendJson(res, 429, { success: false, error: 'アクセス過多のため一時的に制限されています。少し待って再試行してください' });
         }
 
         // 認証・FCMトークン系APIのディスパッチ
