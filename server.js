@@ -1,4 +1,4 @@
-// 変更日時：2026年11月27日 09時57分
+// 変更日時：2026年11月30日 13時12分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -1764,7 +1764,7 @@ function createMailTransporter()
 }
 
 // GAS (Google Apps Script) WebHook 経由でのメール送信 (AUD-36是正: リダイレクト先検証・タイムアウト・応答上限)
-function sendMailViaGas(gasUrl, mailData)
+function sendMailViaGas(gasUrl, mailData, redirectDepth = 0)
 {
     return new Promise((resolve, reject) =>
     {
@@ -1781,54 +1781,30 @@ function sendMailViaGas(gasUrl, mailData)
         };
         if (gasSecret) { headers['X-Webhook-Secret'] = gasSecret; }
 
+        const isRedirectGet = redirectDepth > 0;
         const options = {
             hostname: parsedUrl.hostname,
             path: parsedUrl.pathname + parsedUrl.search,
-            method: 'POST',
-            headers: headers,
-            timeout: 10000
+            method: isRedirectGet ? 'GET' : 'POST',
+            headers: isRedirectGet ? {} : headers,
+            timeout: 15000
         };
 
         const req = https.request(options, (res) =>
         {
-            if (res.statusCode === 302 || res.statusCode === 301 || res.statusCode === 307)
+            if ([301, 302, 303, 307, 308].includes(res.statusCode))
             {
                 const redirectUrl = res.headers.location;
                 res.resume();
+                if (redirectDepth >= 3)
+                {
+                    return reject(new Error('GASリダイレクト回数が上限を超えました'));
+                }
                 if (!redirectUrl || !isAllowedGasUrl(redirectUrl))
                 {
                     return reject(new Error('許可されていないGASリダイレクト先URLです'));
                 }
-                const redirectReq = https.get(redirectUrl, { timeout: 10000 }, (redirectRes) =>
-                {
-                    let body = '';
-                    let bytes = 0;
-                    redirectRes.on('data', chunk =>
-                    {
-                        bytes += chunk.length;
-                        if (bytes <= MAX_GAS_RESPONSE_BYTES) { body += chunk; }
-                    });
-                    redirectRes.on('end', () =>
-                    {
-                        const okStatus = redirectRes.statusCode >= 200 && redirectRes.statusCode < 300;
-                        try
-                        {
-                            const parsed = JSON.parse(body);
-                            if (!okStatus && parsed.success === undefined) { parsed.success = false; }
-                            resolve(parsed);
-                        }
-                        catch (e)
-                        {
-                            resolve({ success: okStatus, statusCode: redirectRes.statusCode, raw: body.slice(0, 512) });
-                        }
-                    });
-                });
-                redirectReq.on('timeout', () =>
-                {
-                    redirectReq.destroy();
-                    reject(new Error('GASリダイレクト応答タイムアウト'));
-                });
-                redirectReq.on('error', (err) => reject(err));
+                sendMailViaGas(redirectUrl, mailData, redirectDepth + 1).then(resolve).catch(reject);
                 return;
             }
 
@@ -1862,7 +1838,10 @@ function sendMailViaGas(gasUrl, mailData)
         });
 
         req.on('error', reject);
-        req.write(postData);
+        if (!isRedirectGet)
+        {
+            req.write(postData);
+        }
         req.end();
     });
 }
@@ -2382,10 +2361,11 @@ async function handleAuthRoutes(req, res, url)
     // [API 1] OTP送信: POST /api/auth/send-otp
     if (req.method === 'POST' && url === '/api/auth/send-otp')
     {
+        let email = '';
         try
         {
             const body = await parseJsonBody(req);
-            const email = (body.email || '').trim().toLowerCase();
+            email = (body.email || '').trim().toLowerCase();
 
             if (!email)
             {
@@ -2442,9 +2422,9 @@ async function handleAuthRoutes(req, res, url)
             `;
 
             const gasUrl = process.env.GAS_MAIL_URL;
+            let delivered = false;
             if (gasUrl)
             {
-                let gasDelivered = false;
                 try
                 {
                     console.log(`[GAS Mail] 送信開始: ${maskedTarget} via ${gasUrl.slice(0, 45)}...`);
@@ -2454,49 +2434,44 @@ async function handleAuthRoutes(req, res, url)
                         text: mailText,
                         html: mailHtml
                     });
-                    gasDelivered = Boolean(gasRes && gasRes.success !== false);
-                    console.log(`[GAS Mail] 送信結果:`, gasDelivered ? '成功' : '失敗');
+                    delivered = Boolean(gasRes && gasRes.success !== false);
+                    console.log(`[GAS Mail] 送信結果:`, delivered ? '成功' : `失敗(${JSON.stringify(gasRes).slice(0, 120)})`);
                 }
                 catch (gasErr)
                 {
                     console.warn('[GAS Mail Error] メール送信失敗:', gasErr.message);
                 }
-
-                if (!gasDelivered)
-                {
-                    otpStore.delete(email);
-                    emailOtpCooldownTracker.delete(email);
-                    res.writeHead(502, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({
-                        success: false,
-                        error: '承認コードメールの送信に失敗しました。しばらく待ってから再試行してください。'
-                    }));
-                    return true;
-                }
-
-                // NEW-02是正: HTTPレスポンスからOTPコードを完全除去し相互承認前提を厳守
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                    success: true,
-                    message: `承認コードを「${maskedTarget}」宛てに送信しました。\n相手の方からLINE等でコードを受け取ってください。`,
-                    targetNotice: maskedTarget
-                }));
-                return true;
             }
 
-            const transporter = createMailTransporter();
-            if (transporter)
+            if (!delivered)
             {
-                const mailOptions = {
-                    from: `"CellPhone App 相互承認" <${process.env.GMAIL_USER}>`,
-                    to: targetEmail,
-                    subject: mailSubject,
-                    text: mailText,
-                    html: mailHtml
-                };
+                const transporter = createMailTransporter();
+                if (transporter)
+                {
+                    try
+                    {
+                        const mailOptions = {
+                            from: `"CellPhone App 相互承認" <${process.env.GMAIL_USER}>`,
+                            to: targetEmail,
+                            subject: mailSubject,
+                            text: mailText,
+                            html: mailHtml
+                        };
 
-                await transporter.sendMail(mailOptions);
-                console.log(`[Cross-Auth OTP Email] 送信完了: ${maskedTarget}`);
+                        await transporter.sendMail(mailOptions);
+                        delivered = true;
+                        console.log(`[Cross-Auth OTP Email] SMTP送信完了: ${maskedTarget}`);
+                    }
+                    catch (smtpErr)
+                    {
+                        console.warn('[SMTP Mail Error] メール送信失敗:', smtpErr.message);
+                    }
+                }
+            }
+
+            if (delivered)
+            {
+                // NEW-02是正: HTTPレスポンスからOTPコードを完全除去し相互承認前提を厳守
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({
                     success: true,
@@ -2506,17 +2481,24 @@ async function handleAuthRoutes(req, res, url)
             }
             else
             {
-                console.error('[OTP Error] GMAIL_USER/GAS_MAIL_URL が未設定のため認証コードを送信できません');
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                    success: false,
-                    error: 'メール送信設定が未構成のため認証コードを発行できません。管理者へお問い合わせください。'
-                }));
+                otpStore.delete(email);
+                emailOtpCooldownTracker.delete(email);
+                const statusCode = (gasUrl || createMailTransporter()) ? 502 : 500;
+                const errMsg = statusCode === 502
+                    ? '承認コードメールの送信に失敗しました。しばらく待ってから再試行してください。'
+                    : 'メール送信設定が未構成のため認証コードを発行できません。管理者へお問い合わせください。';
+                res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ success: false, error: errMsg }));
             }
             return true;
         }
         catch (err)
         {
+            if (email)
+            {
+                otpStore.delete(email);
+                emailOtpCooldownTracker.delete(email);
+            }
             console.error('[OTP Send Error]', err);
             res.writeHead(500, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: false, error: '認証コード送信中にエラーが発生しました' }));
