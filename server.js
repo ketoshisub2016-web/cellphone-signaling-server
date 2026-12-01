@@ -1,4 +1,9 @@
-
+// 変更日時：2026年11月30日 14時47分
+// ============================================================================
+// GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
+// 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
+// ※ server/server.js または server/modules/*.js 変更時に自動上書き生成されます
+// ============================================================================
 const __internalModules = {};
 function __requireModule(name) { return __internalModules[name]; }
 
@@ -5129,6 +5134,21 @@ module.exports = {
 
 return module.exports;
 })({ exports: {} }, {});
+
+// ==================== [Main: server.js] ====================
+// 変更日時：2026年11月19日 18時46分
+// WebRTC Signaling Server エントリポイント (モジュール分割リファクタリング版)
+// 【AI厳守ルール】本ファイルまたは ./modules/*.js を変更した際は、必ず `node scripts/bundle_server_for_github.js` を実行し、
+// `server/server_single_for_github.js` に最新の変更内容を完全上書き反映すること（詳細は「docs/サーバー更新指示書.txt」参照）。
+// 構成モジュール:
+//  - ./modules/stateStore.js          : セッション・オフラインキュー・FCMトークン・非同期デバウンス暗号化ストア
+//  - ./modules/pushAndMail.js         : Firebase Admin FCMプッシュ送信・GAS/SMTPメール送信
+//  - ./modules/chatRelayService.js    : HTTP/WS共通のE2EEチャット・既読・復号エラー中継サービス
+//  - ./modules/httpAuthRoutes.js      : 2段階認証OTP・セッション更新/再バインド・FCM登録API
+//  - ./modules/httpKarexAuthRoutes.js : KareX Firebase Custom Token ＆ Supabase User JWT 発行API
+//  - ./modules/httpVaultRoutes.js     : 認証必須Vaultプロキシ・鍵ラップシークレット配布API
+//  - ./modules/httpChatAndFileRoutes.js: チャット保留取得・既読・メッセージ送信・暗号化ファイル転送API
+//  - ./modules/wsSignaling.js         : WebSocket P2P通話シグナリング ＆ E2EEチャット中継
 
 const http = require('http');
 const { ipConnectionTracker, enforceMapSizeCap, resolveClientIp, flushAllStoresSync, sendJson } = __requireModule('./modules/stateStore');
