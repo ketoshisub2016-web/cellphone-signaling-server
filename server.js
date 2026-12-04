@@ -1,4 +1,4 @@
-// 変更日時：2026年11月30日 14時47分
+// 変更日時：2026年12月04日 13時59分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -181,6 +181,10 @@ const EXPLICIT_STATE_SECRET = (process.env.STATE_ENC_SECRET || '').trim();
 if (EXPLICIT_STATE_SECRET && EXPLICIT_STATE_SECRET.length >= 16)
 {
     console.log('[Security] 環境変数 STATE_ENC_SECRET から状態暗号化キーを分離設定しました');
+}
+else if (process.env.RENDER)
+{
+    console.warn('[Security Warning] 本番Render環境で STATE_ENC_SECRET が未設定（または16文字未満）のため、HMACキー派生鍵にフォールバックしています。独立した高エントロピー鍵の設定を推奨します');
 }
 const STATE_ENC_KEY = (EXPLICIT_STATE_SECRET && EXPLICIT_STATE_SECRET.length >= 16)
     ? crypto.createHash('sha256').update(`STATE_ENC_V2:${EXPLICIT_STATE_SECRET}`).digest()
@@ -501,6 +505,7 @@ function createEncryptedMapStore({
 })
 {
     let timer = null;
+    const pendingMirrors = new Set();
 
     const buildPlainObject = () =>
     {
@@ -520,8 +525,19 @@ function createEncryptedMapStore({
     {
         if (supabaseMirror && encPayload && isSupabaseServiceReady() && remoteLoadDone)
         {
-            supabaseServiceUpsert(supabaseMirror.recordId, supabaseMirror.tag, encPayload);
+            const p = Promise.resolve(
+                supabaseServiceUpsert(supabaseMirror.recordId, supabaseMirror.tag, encPayload)
+            ).catch((e) =>
+            {
+                console.warn(`[${label}] Supabaseミラー送信失敗:`, e && e.message ? e.message : e);
+            }).finally(() =>
+            {
+                pendingMirrors.delete(p);
+            });
+            pendingMirrors.add(p);
+            return p;
         }
+        return null;
     };
 
     const save = () =>
@@ -544,10 +560,16 @@ function createEncryptedMapStore({
             clearTimeout(timer);
             timer = null;
         }
-        if (skipSaveWhen && skipSaveWhen(map)) { return; }
+        if (skipSaveWhen && skipSaveWhen(map)) { return null; }
         const obj = buildPlainObject();
         const encPayload = writeEncryptedJsonFileSync(filePath, obj);
-        mirrorToSupabaseIfReady(encPayload);
+        return mirrorToSupabaseIfReady(encPayload);
+    };
+
+    const awaitPendingMirrors = async () =>
+    {
+        if (pendingMirrors.size === 0) { return; }
+        await Promise.allSettled(Array.from(pendingMirrors));
     };
 
     const load = () =>
@@ -576,7 +598,7 @@ function createEncryptedMapStore({
         }
     };
 
-    const handle = { save, flushSync, load };
+    const handle = { save, flushSync, load, awaitPendingMirrors };
     managedStores.push(handle);
     return handle;
 }
@@ -615,11 +637,22 @@ const fcmTokensPersistence = createEncryptedMapStore({
     legacyPath: LEGACY_FCM_TOKENS_FILE
 });
 
+const OFFLINE_READ_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const OFFLINE_READ_DELIVERED_GRACE_MS = 60 * 1000;
+
 const offlineReadsPersistence = createEncryptedMapStore({
     label: 'Offline Read Store',
     map: offlineReadQueue,
     filePath: OFFLINE_READS_FILE,
-    legacyPath: LEGACY_OFFLINE_READS_FILE
+    legacyPath: LEGACY_OFFLINE_READS_FILE,
+    filterSaveEntry: (k, list, now) => Array.isArray(list) && list.some(r => r && (now - (r.timestamp || 0)) < OFFLINE_READ_TTL_MS),
+    acceptLoadEntry: Object.assign(
+        (k, list, now) => Array.isArray(list) && list.some(r => r && (now - (r.timestamp || 0)) < OFFLINE_READ_TTL_MS),
+        {
+            transform: (list) => Array.isArray(list) ? list.filter(r => r && Array.isArray(r.messageIds) && r.messageIds.length > 0) : []
+        }
+    ),
+    supabaseMirror: { recordId: 'cp_srv_offline_reads_v1', tag: 'srv_reads' }
 });
 
 const attachmentAclsPersistence = createEncryptedMapStore({
@@ -679,6 +712,11 @@ const saveVaultDataStore = () => vaultDataPersistence.save();
 const saveChatChunkFallbackStore = () => chatChunksPersistence.save();
 
 // Render起動直後・揮発後のSupabase永続ストア復元 (通信失敗時は完了固定せず次回再試行)
+function isRemoteStoresLoaded()
+{
+    return remoteLoadDone || !isSupabaseServiceReady();
+}
+
 async function ensureRemoteStoresLoaded()
 {
     if (remoteLoadDone || !isSupabaseServiceReady()) { return true; }
@@ -689,10 +727,11 @@ async function ensureRemoteStoresLoaded()
         let allSucceeded = false;
         try
         {
-            const [phoneRes, secretsRes, revokedRes] = await Promise.all([
+            const [phoneRes, secretsRes, revokedRes, readsRes] = await Promise.all([
                 supabaseServiceSelectWithStatus('cp_srv_phone_store_v1'),
                 supabaseServiceSelectWithStatus('cp_srv_vault_secrets_v1'),
-                supabaseServiceSelectWithStatus('cp_srv_revoked_tokens_v1')
+                supabaseServiceSelectWithStatus('cp_srv_revoked_tokens_v1'),
+                supabaseServiceSelectWithStatus('cp_srv_offline_reads_v1')
             ]);
 
             if (!phoneRes.ok || !secretsRes.ok || !revokedRes.ok)
@@ -727,6 +766,13 @@ async function ensureRemoteStoresLoaded()
             const resavePhone = mergeRemoteEntries(phoneRes.value, phoneStore, (k, v) => Boolean(v), () => phoneStorePersistence.flushSync(), '端末登録');
             const resaveSecrets = mergeRemoteEntries(secretsRes.value, vaultSecretsStore, (k, v) => Boolean(v), () => vaultSecretsPersistence.flushSync(), 'Vaultシークレット');
             const resaveRevoked = mergeRemoteEntries(revokedRes.value, revokedTokens, (k, v) => Number(v) > now, null, '失効トークン');
+            const resaveReads = readsRes.ok ? mergeRemoteEntries(
+                readsRes.value,
+                offlineReadQueue,
+                (k, v) => Array.isArray(v) && v.some(r => r && (now - (r.timestamp || 0)) < OFFLINE_READ_TTL_MS),
+                () => offlineReadsPersistence.flushSync(),
+                '未配信既読'
+            ) : false;
 
             allSucceeded = true;
             remoteLoadDone = true;
@@ -734,6 +780,7 @@ async function ensureRemoteStoresLoaded()
             if (resavePhone) { savePhoneStore(); }
             if (resaveSecrets) { saveVaultSecrets(); }
             if (resaveRevoked) { saveRevokedTokens(); }
+            if (resaveReads) { saveOfflineReads(); }
             return true;
         }
         catch (e)
@@ -1051,6 +1098,7 @@ function isKnownTargetUid(uid)
 {
     if (!isValidUidFormat(uid)) { return false; }
     if (users.has(uid) || fcmTokenStore.has(uid) || profileStore.has(uid)) { return true; }
+    if (offlineMessageQueue.has(uid) || offlineReadQueue.has(uid)) { return true; }
     for (const rec of phoneStore.values())
     {
         if (rec && rec.deviceUid === uid) { return true; }
@@ -1064,25 +1112,62 @@ function isKnownTargetUid(uid)
 
 function enqueueOfflineRead(fromUserId, targetUserId, messageIds)
 {
-    const safeIds = Array.isArray(messageIds)
-        ? messageIds.filter(id => typeof id === 'string' && id.trim().length > 0 && id.length <= 128).slice(0, 200)
+    const cleanIds = Array.isArray(messageIds)
+        ? messageIds.map(id => (typeof id === 'string' ? id.trim() : '')).filter(id => id.length > 0 && id.length <= 128).slice(0, 200)
         : [];
+    const safeIds = Array.from(new Set(cleanIds));
     if (safeIds.length === 0) { return { queued: false, size: 0 }; }
+
     if (!offlineReadQueue.has(targetUserId))
     {
         enforceMapSizeCap(offlineReadQueue, 500);
         offlineReadQueue.set(targetUserId, []);
     }
     const rq = offlineReadQueue.get(targetUserId);
-    if (rq.length >= 300) { return { queued: false, size: rq.length }; }
+    const now = Date.now();
+
+    // 同一送信元からの未配信バッチがあれば重複排除しつつ統合（WS+HTTP二重送信の膨張を防止）
+    const existingBatch = rq.find(item => item && item.fromUserId === fromUserId && !item.deliveredAt);
+    if (existingBatch && Array.isArray(existingBatch.messageIds))
+    {
+        const merged = new Set(existingBatch.messageIds);
+        safeIds.forEach(id => merged.add(id));
+        existingBatch.messageIds = Array.from(merged).slice(-500);
+        existingBatch.timestamp = now;
+        saveOfflineReads();
+        return { queued: true, size: rq.length };
+    }
+
+    if (rq.length >= 300)
+    {
+        // 上限超過時は配信済みや最古エントリを押し出して最新の既読を優先保持
+        const deliveredIdx = rq.findIndex(item => item && item.deliveredAt);
+        rq.splice(deliveredIdx >= 0 ? deliveredIdx : 0, 1);
+    }
     rq.push({
         fromUserId: fromUserId,
         targetUserId: targetUserId,
         messageIds: safeIds,
-        timestamp: Date.now()
+        timestamp: now
     });
     saveOfflineReads();
     return { queued: true, size: rq.length };
+}
+
+// WS再接続直後の即時破棄による欠落を防ぐため、60秒猶予付きで配信済みマークを付与
+function markOfflineReadsDelivered(targetUserId)
+{
+    const rq = offlineReadQueue.get(targetUserId);
+    if (!rq || rq.length === 0) { return; }
+    const now = Date.now();
+    for (const item of rq)
+    {
+        if (item && !item.deliveredAt)
+        {
+            item.deliveredAt = now;
+        }
+    }
+    saveOfflineReads();
 }
 
 function buildChatDedupKey(fromUserId, targetUserId, data)
@@ -1222,6 +1307,39 @@ function flushAllStoresSync()
     }
 }
 
+// VULN-05是正: 終了シグナル時にローカル暗号化保存だけでなく進行中のSupabaseミラー通信完了まで待機
+async function flushAllStoresAsync(timeoutMs = 4000)
+{
+    try
+    {
+        const pending = [];
+        for (const store of managedStores)
+        {
+            const p = store.flushSync();
+            if (p) { pending.push(p); }
+            if (store.awaitPendingMirrors)
+            {
+                pending.push(store.awaitPendingMirrors());
+            }
+        }
+        if (pending.length > 0)
+        {
+            let timerId = null;
+            const timeoutPromise = new Promise((resolve) =>
+            {
+                timerId = setTimeout(resolve, timeoutMs);
+            });
+            await Promise.race([Promise.allSettled(pending), timeoutPromise]);
+            if (timerId) { clearTimeout(timerId); }
+        }
+        console.log('[Graceful Shutdown] 全永続化ストアの暗号化保存およびSupabase同期待機が完了しました');
+    }
+    catch (e)
+    {
+        console.error('[Graceful Shutdown Async Error]', e.message);
+    }
+}
+
 function sendJson(res, statusCode, payload)
 {
     res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1277,6 +1395,35 @@ setInterval(() =>
     {
         if (now - ts > 120000) { recentChatPacketIds.delete(pktKey); }
     }
+    let readsChanged = false;
+    for (const [uid, list] of offlineReadQueue.entries())
+    {
+        if (!Array.isArray(list) || list.length === 0)
+        {
+            offlineReadQueue.delete(uid);
+            readsChanged = true;
+            continue;
+        }
+        const filtered = list.filter(r =>
+        {
+            if (!r || !Array.isArray(r.messageIds) || r.messageIds.length === 0) { return false; }
+            if (r.deliveredAt && (now - r.deliveredAt) > OFFLINE_READ_DELIVERED_GRACE_MS) { return false; }
+            return (now - (r.timestamp || 0)) < OFFLINE_READ_TTL_MS;
+        });
+        if (filtered.length !== list.length)
+        {
+            if (filtered.length === 0)
+            {
+                offlineReadQueue.delete(uid);
+            }
+            else
+            {
+                offlineReadQueue.set(uid, filtered);
+            }
+            readsChanged = true;
+        }
+    }
+    if (readsChanged) { saveOfflineReads(); }
 }, 60000);
 
 module.exports = {
@@ -1324,6 +1471,7 @@ module.exports = {
     saveFcmTokens,
     saveOfflineReads,
     enqueueOfflineRead,
+    markOfflineReadsDelivered,
     buildChatDedupKey,
     upsertOfflineChatPacket,
     isChatSendRateLimited,
@@ -1342,6 +1490,7 @@ module.exports = {
     chatChunkFallbackStore,
     saveChatChunkFallbackStore,
     getOrCreateVaultSecretB64,
+    isRemoteStoresLoaded,
     ensureRemoteStoresLoaded,
     isSupabaseServiceReady,
     supabaseServiceUpsert,
@@ -1349,7 +1498,8 @@ module.exports = {
     supabaseServiceScrub,
     parseJsonBody,
     sendJson,
-    flushAllStoresSync
+    flushAllStoresSync,
+    flushAllStoresAsync
 };
 
 return module.exports;
@@ -2062,7 +2212,14 @@ function getAllowedGoogleClientIds()
         if (!warnedDefaultGoogleClientId)
         {
             warnedDefaultGoogleClientId = true;
-            console.warn('[Security Note] 環境変数 GOOGLE_WEB_CLIENT_IDS が未設定のため既定クライアントIDを使用します');
+            if (process.env.RENDER)
+            {
+                console.warn('[Security Warning] 本番Render環境で GOOGLE_WEB_CLIENT_IDS が未設定のため既定クライアントIDへフォールバックしています');
+            }
+            else
+            {
+                console.warn('[Security Note] 環境変数 GOOGLE_WEB_CLIENT_IDS が未設定のため既定クライアントIDを使用します');
+            }
         }
         return [DEFAULT_FALLBACK_GOOGLE_CLIENT_ID];
     }
@@ -2441,14 +2598,26 @@ async function handleAuthRoutes(req, res, url)
 
             if (!isExactMatch)
             {
+                // VULN-02是正: 登録済み公開鍵がある場合のidToken単独上書きを即時遮断し、環境変数で初回未登録分もOTP必須へ移行可能にする
                 const hasSessionProof = hasValidEmailSession(incomingSessionToken, deviceUid, emailHash);
-                const hasGoogleProof = !hasSessionProof && idToken ? await verifyGoogleIdToken(idToken, email) : false;
+                const requireOtpOnKeyChange = (process.env.REQUIRE_OTP_ON_KEY_CHANGE || '').trim().toLowerCase() === 'true';
+                const allowIdTokenInitialBind = !existingCleanPub && !requireOtpOnKeyChange;
+                const hasGoogleProof = !hasSessionProof && allowIdTokenInitialBind && idToken
+                    ? await verifyGoogleIdToken(idToken, email)
+                    : false;
                 if (!hasSessionProof && !hasGoogleProof)
                 {
-                    console.warn(`[Device Key Auth Rejected] 未承認または鍵不一致の端末ログイン試行を遮断: ${maskEmail(email)} (UID: ${deviceUid})`);
-                    return sendJson(res, 401, { success: false, code: 'DEVICE_AUTH_REQUIRED', error: '端末鍵の登録・更新にはGoogleログイン確認またはOTP承認が必要です' });
+                    const rejectCode = (existingCleanPub || requireOtpOnKeyChange) ? 'DEVICE_OTP_REQUIRED' : 'DEVICE_AUTH_REQUIRED';
+                    console.warn(`[Device Key Auth Rejected] 未承認または鍵不一致の端末ログイン試行を遮断 (${rejectCode}): ${maskEmail(email)} (UID: ${deviceUid})`);
+                    return sendJson(res, 401, {
+                        success: false,
+                        code: rejectCode,
+                        error: rejectCode === 'DEVICE_OTP_REQUIRED'
+                            ? '端末鍵が登録済みと一致しないか変更されたため、相互承認OTP認証が必要です'
+                            : '端末鍵の登録・更新には有効なセッションまたはOTP承認が必要です'
+                    });
                 }
-                console.log(`[Device Key Auth] ${hasGoogleProof ? 'Google IDToken' : '有効Session'}により端末公開鍵を安全に登録・更新: ${maskEmail(email)} (UID: ${deviceUid})`);
+                console.log(`[Device Key Auth] ${hasGoogleProof ? '初回Google IDToken' : '有効Session'}により端末公開鍵を安全に登録・更新: ${maskEmail(email)} (UID: ${deviceUid})`);
                 phoneStore.set(email, { ...(registeredRec || {}), deviceUid, devicePubKey, linkedAt: Date.now() });
                 savePhoneStore();
             }
@@ -2602,17 +2771,31 @@ async function handleAuthRoutes(req, res, url)
                 return sendJson(res, 409, { success: false, error: 'この端末識別子は別アカウントに紐づいています' });
             }
 
+            const registeredRec = phoneStore.get(email);
+            const existingCleanPub = registeredRec?.devicePubKey ? registeredRec.devicePubKey.trim().replace(/\s+/g, '') : '';
+            const incomingCleanPub = devicePubKey.replace(/\s+/g, '');
+            const isExactMatch = Boolean(existingCleanPub && existingCleanPub === incomingCleanPub && registeredRec?.deviceUid === deviceUid);
             const hasValidSessionForEmail = hasValidEmailSession(sessionToken, deviceUid, emailHash);
-            const hasValidGoogleIdToken = !hasValidSessionForEmail && idToken ? await verifyGoogleIdToken(idToken, email) : false;
+            const requireOtpOnKeyChange = (process.env.REQUIRE_OTP_ON_KEY_CHANGE || '').trim().toLowerCase() === 'true';
+            const allowIdTokenInitialBind = (!existingCleanPub && !requireOtpOnKeyChange) || isExactMatch;
+            const hasValidGoogleIdToken = !hasValidSessionForEmail && allowIdTokenInitialBind && idToken
+                ? await verifyGoogleIdToken(idToken, email)
+                : false;
             if (!hasValidSessionForEmail && !hasValidGoogleIdToken)
             {
-                console.warn(`[Device Link Blocked] 未認証での端末鍵登録・更新試行を遮断: ${maskEmail(email)} (UID: ${deviceUid})`);
-                return sendJson(res, 401, { success: false, code: 'DEVICE_AUTH_REQUIRED', error: '端末の紐づけにはログインセッションまたはGoogle本人確認が必要です' });
+                const rejectCode = ((existingCleanPub && !isExactMatch) || requireOtpOnKeyChange) ? 'DEVICE_OTP_REQUIRED' : 'DEVICE_AUTH_REQUIRED';
+                console.warn(`[Device Link Blocked] 未承認での端末鍵登録・更新試行を遮断 (${rejectCode}): ${maskEmail(email)} (UID: ${deviceUid})`);
+                return sendJson(res, 401, {
+                    success: false,
+                    code: rejectCode,
+                    error: rejectCode === 'DEVICE_OTP_REQUIRED'
+                        ? '登録済み端末鍵の上書きには相互承認OTPによる本人確認が必要です'
+                        : '端末の紐づけには有効なセッションまたはOTP承認が必要です'
+                });
             }
 
             recordAuthNonce(nonce);
-            const existingRec = phoneStore.get(email) || {};
-            phoneStore.set(email, { ...existingRec, deviceUid, devicePubKey, linkedAt: Date.now() });
+            phoneStore.set(email, { ...(registeredRec || {}), deviceUid, devicePubKey, linkedAt: Date.now() });
             savePhoneStore();
 
             console.log(`[Device Link Success] 端末とGoogleアカウントを正常に紐づけました: ${maskEmail(email)} (UID: ${deviceUid})`);
@@ -3668,7 +3851,7 @@ return module.exports;
 
 // ==================== [Module: ./modules/httpChatAndFileRoutes.js] ====================
 __internalModules['./modules/httpChatAndFileRoutes'] = (function(module, exports) {
-// 変更日時：2026年11月30日 14時26分
+// 変更日時：2026年12月03日 11時05分
 // [サーバーモジュール] チャット保留取得・既読・メッセージ送信・暗号化ファイル転送・プロフィールHTTPルート
 
 const crypto = require('crypto');
@@ -3691,6 +3874,7 @@ const {
     saveAttachmentAcls,
     profileStore,
     saveProfiles,
+    ensureRemoteStoresLoaded,
     isSupabaseServiceReady,
     supabaseServiceUpsert,
     supabaseServiceSelect,
@@ -3792,6 +3976,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            await ensureRemoteStoresLoaded();
             const targetUserId = (parsedReqUrl.searchParams.get('userId') || '').trim();
             const token = extractBearerToken(req);
 
@@ -3834,6 +4019,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            await ensureRemoteStoresLoaded();
             const headerToken = extractBearerToken(req);
             if (headerToken && !isValidSession(headerToken, undefined, false))
             {
@@ -3857,7 +4043,8 @@ async function handleChatAndFileRoutes(req, res, url)
             {
                 return sendJson(res, 429, { success: false, error: '既読通知の送信頻度が高すぎます' });
             }
-            if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))
+            // 相手が再起動後未アクセス・一時ログアウト状態でも正規UID形式なら既読キューへ受理
+            if (!isValidUidFormat(targetUserId) && !targetUserId.startsWith('bot_'))
             {
                 return sendJson(res, 400, { success: false, error: '指定された宛先ユーザーが存在しません' });
             }
@@ -3889,6 +4076,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            await ensureRemoteStoresLoaded();
             const headerToken = extractBearerToken(req);
             if (headerToken && !isValidSession(headerToken, undefined, false))
             {
@@ -4503,7 +4691,7 @@ return module.exports;
 
 // ==================== [Module: ./modules/wsSignaling.js] ====================
 __internalModules['./modules/wsSignaling'] = (function(module, exports) {
-// 変更日時：2026年11月30日 14時26分
+// 変更日時：2026年12月03日 11時06分
 // [サーバーモジュール] WebSocket P2P通話シグナリング ＆ E2EEチャット・既読リアルタイム中継
 
 const WebSocket = require('ws');
@@ -4524,6 +4712,9 @@ const {
     isValidSession,
     saveOfflineQueue,
     saveOfflineReads,
+    markOfflineReadsDelivered,
+    isRemoteStoresLoaded,
+    ensureRemoteStoresLoaded,
     isChatSendRateLimited
 } = __requireModule('./modules/stateStore');
 const { sendIncomingCallPush } = __requireModule('./modules/pushAndMail');
@@ -4666,10 +4857,14 @@ function setupWebSocketServer(server)
         ws.rateLimitWindowStart = Date.now();
         ws.messageCountInWindow = 0;
 
-        ws.on('message', (message) =>
+        const handleWsMessage = async (message) =>
         {
             try
             {
+                if (!isRemoteStoresLoaded())
+                {
+                    await ensureRemoteStoresLoaded();
+                }
                 if (message.length > 512 * 1024)
                 {
                     console.warn(`[Security Block] 許容サイズ(512KB)超過のWebSocketパケットを遮断: size=${message.length}`);
@@ -4765,9 +4960,8 @@ function setupWebSocketServer(server)
                                     messageIds: r.messageIds
                                 }));
                             }
+                            markOfflineReadsDelivered(userId);
                         }
-                        offlineReadQueue.delete(userId);
-                        saveOfflineReads();
                     }
                     return;
                 }
@@ -4955,7 +5149,8 @@ function setupWebSocketServer(server)
                     }
                     if (isChatSendRateLimited(regUid)) { return; }
                     const targetUserId = typeof (data.targetUserId || data.targetId) === 'string' ? (data.targetUserId || data.targetId).trim() : '';
-                    if (!targetUserId || (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))) { return; }
+                    // 再起動直後や相手ログアウト中でも正規UID形式なら既読キューへ受理
+                    if (!targetUserId || (!isValidUidFormat(targetUserId) && !targetUserId.startsWith('bot_'))) { return; }
 
                     const rawIds = Array.isArray(data.messageIds) ? data.messageIds : (Array.isArray(data.ids) ? data.ids : []);
                     relayChatReadReceipt({
@@ -5101,6 +5296,14 @@ function setupWebSocketServer(server)
             {
                 console.error('JSON parse or forward error:', e.message);
             }
+        };
+
+        let wsMessageChain = Promise.resolve();
+        ws.on('message', (message) =>
+        {
+            wsMessageChain = wsMessageChain
+                .then(() => handleWsMessage(message))
+                .catch((e) => { console.error('WS message chain error:', e.message); });
         });
 
         let isCleanedUp = false;
@@ -5151,7 +5354,7 @@ return module.exports;
 //  - ./modules/wsSignaling.js         : WebSocket P2P通話シグナリング ＆ E2EEチャット中継
 
 const http = require('http');
-const { ipConnectionTracker, enforceMapSizeCap, resolveClientIp, flushAllStoresSync, sendJson } = __requireModule('./modules/stateStore');
+const { ipConnectionTracker, enforceMapSizeCap, resolveClientIp, flushAllStoresSync, flushAllStoresAsync, sendJson } = __requireModule('./modules/stateStore');
 const { handleAuthRoutes } = __requireModule('./modules/httpAuthRoutes');
 const { handleKarexAuthRoutes } = __requireModule('./modules/httpKarexAuthRoutes');
 const { handleVaultRoutes } = __requireModule('./modules/httpVaultRoutes');
@@ -5272,19 +5475,27 @@ const server = http.createServer(async (req, res) =>
 setupWebSocketServer(server);
 
 // グレースフルシャットダウン
-process.on('SIGTERM', () =>
+// VULN-05是正: SIGTERM / SIGINT受信時にローカル暗号化保存と進行中Supabaseアップサート完了を待機
+let isShuttingDown = false;
+async function handleShutdownSignal(signalName)
 {
-    console.log('[SIGTERM] シグナル受信: データを同期保存してシャットダウンします');
-    flushAllStoresSync();
+    if (isShuttingDown) { return; }
+    isShuttingDown = true;
+    console.log(`[${signalName}] シグナル受信: データを同期保存・Supabaseミラー待機してシャットダウンします`);
+    try
+    {
+        await flushAllStoresAsync(4000);
+    }
+    catch (_)
+    {
+        flushAllStoresSync();
+    }
     process.exit(0);
-});
+}
 
-process.on('SIGINT', () =>
-{
-    console.log('[SIGINT] シグナル受信: データを同期保存してシャットダウンします');
-    flushAllStoresSync();
-    process.exit(0);
-});
+process.on('SIGTERM', () => handleShutdownSignal('SIGTERM'));
+
+process.on('SIGINT', () => handleShutdownSignal('SIGINT'));
 
 // サーバー起動
 server.listen(port, () =>
