@@ -1,4 +1,4 @@
-// 変更日時：2026年12月04日 13時59分
+// 変更日時：2026年12月05日 10時51分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -818,6 +818,27 @@ async function getOrCreateVaultSecretB64(email)
     return newSecret;
 }
 
+// VULN-03是正: ゼロ知識Vault V5移行完了後のサーバー保持V4ラップ秘密鍵完全削除
+async function purgeVaultSecret(email)
+{
+    const loaded = await ensureRemoteStoresLoaded();
+    if (isSupabaseServiceReady() && !loaded)
+    {
+        throw new Error('Supabaseストア復元待機中のため秘密鍵削除を中断しました');
+    }
+    const emailHash = sha256(email);
+    const existed = vaultSecretsStore.delete(emailHash);
+    if (existed)
+    {
+        saveVaultSecrets();
+    }
+    if (isSupabaseServiceReady())
+    {
+        await supabaseServiceScrub(`cp_srv_sec_${emailHash}`, '');
+    }
+    return true;
+}
+
 // セッショントークン検証・発行・失効管理
 function extractTokenJti(token)
 {
@@ -1490,6 +1511,7 @@ module.exports = {
     chatChunkFallbackStore,
     saveChatChunkFallbackStore,
     getOrCreateVaultSecretB64,
+    purgeVaultSecret,
     isRemoteStoresLoaded,
     ensureRemoteStoresLoaded,
     isSupabaseServiceReady,
@@ -1760,6 +1782,7 @@ function buildChatFcmPayload(senderName, fromUserId, data)
         pfsVer: data.pfsVer ? String(data.pfsVer) : '',
         ephemPub: data.ephemPub || '',
         ephemSig: data.ephemSig || '',
+        recvPreKeyId: data.recvPreKeyId || '',
         timestamp: data.timestamp || Date.now()
     };
 }
@@ -1820,6 +1843,7 @@ async function sendChatMessagePush(targetFcmToken, chatData)
             pfsVer: String(chatData.pfsVer || ''),
             ephemPub: String(chatData.ephemPub || ''),
             ephemSig: String(chatData.ephemSig || ''),
+            recvPreKeyId: String(chatData.recvPreKeyId || ''),
             timestamp: String(chatData.timestamp || Date.now())
         };
 
@@ -1832,6 +1856,7 @@ async function sendChatMessagePush(targetFcmToken, chatData)
             dataPayload.pfsVer = '';
             dataPayload.ephemPub = '';
             dataPayload.ephemSig = '';
+            dataPayload.recvPreKeyId = '';
             dataPayload.text = '';
             dataPayload.truncatedForSync = 'true';
         }
@@ -1938,6 +1963,11 @@ function relayEncryptedChatPacket({ fromUserId, targetUserId, pktType, rawData, 
     if (rawData.pfsVer) { safePacket.pfsVer = Number(rawData.pfsVer) || 2; }
     if (typeof rawData.ephemPub === 'string' && rawData.ephemPub) { safePacket.ephemPub = rawData.ephemPub.slice(0, 512); }
     if (typeof rawData.ephemSig === 'string' && rawData.ephemSig) { safePacket.ephemSig = rawData.ephemSig.slice(0, 512); }
+    if (typeof rawData.recvPreKeyId === 'string' && rawData.recvPreKeyId) { safePacket.recvPreKeyId = rawData.recvPreKeyId.trim().slice(0, 64); }
+    if (typeof rawData.preKeyBundle === 'string' && rawData.preKeyBundle && rawData.preKeyBundle.length <= 8192)
+    {
+        safePacket.preKeyBundle = rawData.preKeyBundle;
+    }
     if (rawData.imageBase64 && typeof rawData.imageBase64 === 'string' && rawData.imageBase64.length <= 512 * 1024)
     {
         safePacket.imageBase64 = rawData.imageBase64;
@@ -3271,6 +3301,7 @@ const {
     chatChunkFallbackStore,
     saveChatChunkFallbackStore,
     getOrCreateVaultSecretB64,
+    purgeVaultSecret,
     ensureRemoteStoresLoaded,
     isSupabaseServiceReady,
     supabaseServiceUpsert,
@@ -3390,7 +3421,7 @@ function resolveVaultRecordIds(vaultType, email, deviceUid)
     return null;
 }
 
-// Vault暗号文の形式検証 (SEC-08対策: V3メール鍵データのV4領域混入をサーバー側でも防止)
+// Vault暗号文の形式検証 (SEC-08 & VULN-03対策: V4/V5許可、V3レガシーのV4/V5領域混入は完全禁止)
 function isAllowedCipherFormat(vaultType, payload)
 {
     if (typeof payload !== 'string' || !payload || payload.length > MAX_VAULT_PAYLOAD_BYTES)
@@ -3403,19 +3434,22 @@ function isAllowedCipherFormat(vaultType, payload)
     }
     if (vaultType === 'chat')
     {
-        return payload.startsWith('ENC_BK_V4Z:') || payload.startsWith('ENC_BK_V4:');
+        return payload.startsWith('ENC_BK_V5Z:') || payload.startsWith('ENC_BK_V5:') ||
+            payload.startsWith('ENC_BK_V4Z:') || payload.startsWith('ENC_BK_V4:');
     }
-    return payload.startsWith('ENC_BK_V4:');
+    return payload.startsWith('ENC_BK_V5:') || payload.startsWith('ENC_BK_V5Z:') ||
+        payload.startsWith('ENC_BK_V4:');
 }
 
-// チャット差分チャンク暗号文検証 (GZIP+V4 または V4 のみ許可)
+// チャット差分チャンク暗号文検証 (GZIP+V5 / V5 / GZIP+V4 / V4 を許可)
 function isAllowedChunkCipher(payload, maxBytes)
 {
     if (typeof payload !== 'string' || !payload || payload.length > maxBytes)
     {
         return false;
     }
-    return payload.startsWith('ENC_BK_V4Z:') || payload.startsWith('ENC_BK_V4:');
+    return payload.startsWith('ENC_BK_V5Z:') || payload.startsWith('ENC_BK_V5:') ||
+        payload.startsWith('ENC_BK_V4Z:') || payload.startsWith('ENC_BK_V4:');
 }
 
 // チャット差分チャンク用の決定論的レコードIDを解決
@@ -3658,15 +3692,34 @@ async function handleVaultRoutes(req, res, url)
         return true;
     }
 
-    // [API Vault 1] 認証済みクライアント向けアカウント固有ラップシークレット取得
+    // [API Vault 1] 認証済みクライアント向けアカウント固有ラップシークレット取得 (V5移行済みアカウントには新規鍵発行を抑止)
     if (req.method === 'POST' && pathname === '/api/vault/wrap-key')
     {
         try
         {
             if (!preAuthenticateBearer(req, res)) { return true; }
+            await ensureRemoteStoresLoaded();
             const body = await parseJsonBody(req, 64 * 1024);
             const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
             if (!auth) { return true; }
+
+            const accIds = resolveVaultRecordIds('account', auth.email, auth.deviceUid);
+            const accRec = accIds ? vaultDataStore.get(accIds.v4Id) : null;
+            let accPayload = accRec ? accRec.payload : '';
+            if (!accPayload && accIds && isSupabaseServiceReady())
+            {
+                accPayload = await supabaseServiceSelect(accIds.v4Id) || '';
+            }
+            if (accPayload && (accPayload.startsWith('ENC_BK_V5:') || accPayload.startsWith('ENC_BK_V5Z:')))
+            {
+                sendJson(res, 200, {
+                    success: true,
+                    vaultSecretB64: '',
+                    version: 5,
+                    zeroKnowledge: true
+                });
+                return true;
+            }
 
             const vaultSecretB64 = await getOrCreateVaultSecretB64(auth.email);
             sendJson(res, 200, {
@@ -3681,6 +3734,46 @@ async function handleVaultRoutes(req, res, url)
             console.error('[Vault Wrap Key Error]', err.message);
             const status = err && err.message && err.message.includes('復元が一時失敗中') ? 503 : 500;
             sendJson(res, status, { success: false, error: 'ラップ鍵の取得に失敗しました' });
+            return true;
+        }
+    }
+
+    // [API Vault 1.5] VULN-03是正: ゼロ知識V5移行完了後にサーバー保管のV4ラップ秘密鍵を完全消去
+    if (req.method === 'POST' && pathname === '/api/vault/v5-purge-server-secret')
+    {
+        try
+        {
+            if (!preAuthenticateBearer(req, res)) { return true; }
+            await ensureRemoteStoresLoaded();
+            const body = await parseJsonBody(req, 64 * 1024);
+            const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
+            if (!auth) { return true; }
+
+            const accIds = resolveVaultRecordIds('account', auth.email, auth.deviceUid);
+            const accRec = accIds ? vaultDataStore.get(accIds.v4Id) : null;
+            let accPayload = accRec ? accRec.payload : '';
+            if (!accPayload && accIds && isSupabaseServiceReady())
+            {
+                accPayload = await supabaseServiceSelect(accIds.v4Id) || '';
+            }
+            if (!accPayload || (!accPayload.startsWith('ENC_BK_V5:') && !accPayload.startsWith('ENC_BK_V5Z:')))
+            {
+                sendJson(res, 409, {
+                    success: false,
+                    error: 'Account VaultがまだV5形式へ再暗号化されていないためサーバー秘密鍵を保持しています'
+                });
+                return true;
+            }
+
+            await purgeVaultSecret(auth.email);
+            console.log(`[Vault V5 Purge] サーバー保持V4ラップ秘密鍵を完全消去しました: ${maskEmail(auth.email)}`);
+            sendJson(res, 200, { success: true, purged: true, zeroKnowledge: true });
+            return true;
+        }
+        catch (err)
+        {
+            console.error('[Vault V5 Purge Error]', err.message);
+            sendJson(res, 500, { success: false, error: 'V5秘密鍵のサーバー消去処理に失敗しました' });
             return true;
         }
     }
