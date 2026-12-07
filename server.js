@@ -1,16 +1,8 @@
-// 変更日時：2026年12月07日 12時27分
-// ============================================================================
-// GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
-// 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
-// ※ server/server.js または server/modules/*.js 変更時に自動上書き生成されます
-// ============================================================================
+
 const __internalModules = {};
 function __requireModule(name) { return __internalModules[name]; }
 
-// ==================== [Module: ./modules/stateStore.js] ====================
 __internalModules['./modules/stateStore'] = (function(module, exports) {
-// 変更日時：2026年12月07日 12時30分
-// [サーバーモジュール] セッション・オフラインキュー・FCMトークン・レート制限・非同期デバウンス暗号化ストア
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -264,6 +256,11 @@ function maskEmail(addr)
 function sha256(text)
 {
     return crypto.createHash('sha256').update(String(text || '').toLowerCase().trim()).digest('hex');
+}
+
+function sha256Raw(text)
+{
+    return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
 }
 
 function enforceMapSizeCap(map, maxEntries = 5000)
@@ -869,11 +866,22 @@ function verifyEcdsaSignature(rawPubKey, candidateMessages, signatureB64)
     }
 }
 
+function isVaultV5Purged(email)
+{
+    const emailHash = sha256(email);
+    const existing = vaultSecretsStore.get(emailHash);
+    return Boolean(existing && existing.v5Purged === true);
+}
+
 async function getOrCreateVaultSecretB64(email)
 {
     const loaded = await ensureRemoteStoresLoaded();
     const emailHash = sha256(email);
     const existing = vaultSecretsStore.get(emailHash);
+    if (existing && existing.v5Purged === true)
+    {
+        throw new Error('V5移行済みアカウントのためサーバー側V4ラップ鍵は恒久削除されています');
+    }
     if (existing && typeof existing.secretB64 === 'string' && existing.secretB64.length >= 32)
     {
         return existing.secretB64;
@@ -889,7 +897,7 @@ async function getOrCreateVaultSecretB64(email)
     return newSecret;
 }
 
-// VULN-03是正: ゼロ知識Vault V5移行完了後のサーバー保持V4ラップ秘密鍵完全削除
+// VULN-03 & VULN-22是正: ゼロ知識Vault V5移行完了後のサーバー保持V4ラップ秘密鍵完全削除と不可逆Tombstone記録
 async function purgeVaultSecret(email)
 {
     const loaded = await ensureRemoteStoresLoaded();
@@ -898,11 +906,8 @@ async function purgeVaultSecret(email)
         throw new Error('Supabaseストア復元待機中のため秘密鍵削除を中断しました');
     }
     const emailHash = sha256(email);
-    const existed = vaultSecretsStore.delete(emailHash);
-    if (existed)
-    {
-        saveVaultSecrets();
-    }
+    vaultSecretsStore.set(emailHash, { v5Purged: true, purgedAt: Date.now() });
+    saveVaultSecrets();
     if (isSupabaseServiceReady())
     {
         await supabaseServiceScrub(`cp_srv_sec_${emailHash}`, '');
@@ -1578,6 +1583,7 @@ module.exports = {
     resolveClientIp,
     maskEmail,
     sha256,
+    sha256Raw,
     saveSessions,
     revokeSessionToken,
     registerLogoutHook,
@@ -1614,6 +1620,7 @@ module.exports = {
     chatChunkFallbackStore,
     saveChatChunkFallbackStore,
     getOrCreateVaultSecretB64,
+    isVaultV5Purged,
     purgeVaultSecret,
     isRemoteStoresLoaded,
     ensureRemoteStoresLoaded,
@@ -3381,6 +3388,7 @@ const {
     chatChunkFallbackStore,
     saveChatChunkFallbackStore,
     getOrCreateVaultSecretB64,
+    isVaultV5Purged,
     purgeVaultSecret,
     requireRemoteAuthStoresReady,
     isSupabaseServiceReady,
@@ -3522,6 +3530,16 @@ function isAllowedCipherFormat(vaultType, payload)
         payload.startsWith('ENC_BK_V4:');
 }
 
+function isV5Cipher(payload)
+{
+    return typeof payload === 'string' && (payload.startsWith('ENC_BK_V5:') || payload.startsWith('ENC_BK_V5Z:'));
+}
+
+function isV4Cipher(payload)
+{
+    return typeof payload === 'string' && (payload.startsWith('ENC_BK_V4:') || payload.startsWith('ENC_BK_V4Z:'));
+}
+
 // チャット差分チャンク暗号文検証 (GZIP+V5 / V5 / GZIP+V4 / V4 を許可)
 function isAllowedChunkCipher(payload, maxBytes)
 {
@@ -3655,6 +3673,15 @@ async function handleChatChunkPost(req, res)
         }
 
         const ids = resolveChatChunkRecordIds(auth.email, chunkId);
+        if (isV4Cipher(encryptedPayload) || (indexPayload && isV4Cipher(indexPayload)))
+        {
+            const curIndex = isVaultV5Purged(auth.email) ? null : await readChunkRecord(ids.indexId);
+            if (isVaultV5Purged(auth.email) || isV5Cipher(curIndex))
+            {
+                sendJson(res, 409, { success: false, error: 'V5移行済みアカウントへV4チャンクを書き込むことはできません' });
+                return;
+            }
+        }
         const chunkWrite = await writeChunkRecord(ids.chunkRecordId, 'chat_chunk_v4', encryptedPayload);
         if (!chunkWrite.ok)
         {
@@ -3784,6 +3811,16 @@ async function handleVaultRoutes(req, res, url)
             const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
             if (!auth) { return true; }
 
+            if (isVaultV5Purged(auth.email))
+            {
+                sendJson(res, 200, {
+                    success: true,
+                    vaultSecretB64: '',
+                    version: 5,
+                    zeroKnowledge: true
+                });
+                return true;
+            }
             const accIds = resolveVaultRecordIds('account', auth.email, auth.deviceUid);
             const accRec = accIds ? vaultDataStore.get(accIds.v4Id) : null;
             let accPayload = accRec ? accRec.payload : '';
@@ -3791,7 +3828,7 @@ async function handleVaultRoutes(req, res, url)
             {
                 accPayload = await supabaseServiceSelect(accIds.v4Id) || '';
             }
-            if (accPayload && (accPayload.startsWith('ENC_BK_V5:') || accPayload.startsWith('ENC_BK_V5Z:')))
+            if (isV5Cipher(accPayload))
             {
                 sendJson(res, 200, {
                     success: true,
@@ -3881,6 +3918,25 @@ async function handleVaultRoutes(req, res, url)
             {
                 sendJson(res, 400, { success: false, error: '不正または旧形式のVault暗号文は保存できません' });
                 return true;
+            }
+            if ((vaultType === 'account' || vaultType === 'chat') && isV4Cipher(encryptedPayload))
+            {
+                let v5AlreadyActive = isVaultV5Purged(auth.email);
+                if (!v5AlreadyActive)
+                {
+                    const existingLocal = vaultDataStore.get(ids.v4Id)?.payload;
+                    v5AlreadyActive = isV5Cipher(existingLocal);
+                    if (!v5AlreadyActive && isSupabaseServiceReady())
+                    {
+                        const existingRemote = await supabaseServiceSelect(ids.v4Id);
+                        v5AlreadyActive = isV5Cipher(existingRemote);
+                    }
+                }
+                if (v5AlreadyActive)
+                {
+                    sendJson(res, 409, { success: false, error: 'V5移行済みアカウントへV4形式で上書きすることはできません' });
+                    return true;
+                }
             }
 
             enforceMapSizeCap(vaultDataStore, 5000);
@@ -4021,10 +4077,7 @@ module.exports = { handleVaultRoutes };
 return module.exports;
 })({ exports: {} }, {});
 
-// ==================== [Module: ./modules/httpChatAndFileRoutes.js] ====================
 __internalModules['./modules/httpChatAndFileRoutes'] = (function(module, exports) {
-// 変更日時：2026年12月07日 12時32分
-// [サーバーモジュール] チャット保留取得・既読・メッセージ送信・暗号化ファイル転送・プロフィールHTTPルート
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -4050,6 +4103,8 @@ const {
     requireRemoteAuthStoresReady,
     verifyEcdsaSignature,
     sha256,
+    sha256Raw,
+    isVaultV5Purged,
     isSupabaseServiceReady,
     supabaseServiceUpsert,
     supabaseServiceSelect,
@@ -4090,11 +4145,11 @@ function verifyProfileUpdateSignatureOnServer(token, userId, name, avatarHash, t
     const regPub = regRec?.devicePubKey ? regRec.devicePubKey.trim().replace(/\s+/g, '') : '';
     if (!regPub || regRec?.deviceUid !== userId)
     {
-        return true;
+        return false;
     }
     if (signatureV2)
     {
-        const nameDigest = name ? sha256(name) : '';
+        const nameDigest = name ? sha256Raw(name) : '';
         return verifyEcdsaSignature(regPub, `PROFILE_SIG_V2:${userId}:${nameDigest}:${avatarHash}:${timestamp}`, signatureV2);
     }
     if (signature)
@@ -4596,14 +4651,22 @@ async function handleChatAndFileRoutes(req, res, url)
             {
                 return sendJson(res, 400, { success: false, error: '引数が不足または型が不正です' });
             }
-            if (!backupData.startsWith('ENC_BK_V4:') && !backupData.startsWith('ENC_BK_V4Z:'))
+            const isAllowedFormat = backupData.startsWith('ENC_BK_V5:') || backupData.startsWith('ENC_BK_V5Z:') ||
+                backupData.startsWith('ENC_BK_V4:') || backupData.startsWith('ENC_BK_V4Z:');
+            if (!isAllowedFormat)
             {
-                return sendJson(res, 400, { success: false, error: '暗号化V4形式以外のバックアップは保存できません' });
+                return sendJson(res, 400, { success: false, error: '暗号化V4/V5形式以外のバックアップは保存できません' });
             }
             if (!isValidSession(token, userId))
             {
                 console.warn(`[Security Block] 未認証または不正トークンによるバックアップ保存要求を遮断: ${userId}`);
                 return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
+            }
+            const sess = resolveActiveSession(token);
+            const isIncomingV4 = backupData.startsWith('ENC_BK_V4:') || backupData.startsWith('ENC_BK_V4Z:');
+            if (isIncomingV4 && sess && sess.email && isVaultV5Purged(sess.email))
+            {
+                return sendJson(res, 409, { success: false, error: 'V5移行済みアカウントにV4形式のバックアップは上書きできません' });
             }
 
             const nowTime = Date.now();
@@ -4963,6 +5026,51 @@ const {
 } = __requireModule('./modules/chatRelayService');
 
 const callInviteRateMap = new Map();
+const callSignalRateMap = new Map();
+
+function isCallSignalRateLimited(uid)
+{
+    if (!uid) { return true; }
+    const nowTime = Date.now();
+    const rec = callSignalRateMap.get(uid) || { count: 0, resetAt: nowTime + 1000 };
+    if (nowTime > rec.resetAt)
+    {
+        rec.count = 1;
+        rec.resetAt = nowTime + 1000;
+    }
+    else
+    {
+        rec.count += 1;
+        if (rec.count > 40) { return true; }
+    }
+    enforceMapSizeCap(callSignalRateMap, 2000);
+    callSignalRateMap.set(uid, rec);
+    return false;
+}
+
+function sanitizeSignalForwardPacket(type, currentRoomId, currentUserId, data)
+{
+    const base = { type, roomId: currentRoomId, userId: currentUserId };
+    if (type === 'offer' || type === 'answer')
+    {
+        if (typeof data.sdp_enc !== 'string' || !data.sdp_enc || data.sdp_enc.length > 64 * 1024) { return null; }
+        base.sdp_enc = data.sdp_enc;
+        return base;
+    }
+    if (type === 'candidate')
+    {
+        if (typeof data.candidate_enc !== 'string' || !data.candidate_enc || data.candidate_enc.length > 16 * 1024) { return null; }
+        base.candidate_enc = data.candidate_enc;
+        return base;
+    }
+    if (type === 'avatar_sync')
+    {
+        if (typeof data.avatar_enc !== 'string' || !data.avatar_enc || data.avatar_enc.length > 64 * 1024) { return null; }
+        base.avatar_enc = data.avatar_enc;
+        return base;
+    }
+    return null;
+}
 
 function isCallInviteRateLimited(callerUid)
 {
@@ -5504,7 +5612,18 @@ function setupWebSocketServer(server)
                         console.warn(`[Security Block] シグナリングなりすましパケットを遮断: current=${currentUserId}, payloadSender=${senderId}`);
                         return;
                     }
-                    data.userId = currentUserId;
+                    if (isCallSignalRateLimited(currentUserId))
+                    {
+                        console.warn(`[Rate Limit Exceeded] 通話シグナリング送信レート超過を遮断: uid=${currentUserId}`);
+                        return;
+                    }
+                    const safeSignalPacket = sanitizeSignalForwardPacket(type, currentRoomId, currentUserId, data);
+                    if (!safeSignalPacket)
+                    {
+                        console.warn(`[Security Block] 不正形式の通話シグナリングパケットを遮断: type=${type}, uid=${currentUserId}`);
+                        return;
+                    }
+                    const forwardStr = JSON.stringify(safeSignalPacket);
 
                     if (rooms.has(currentRoomId))
                     {
@@ -5523,7 +5642,7 @@ function setupWebSocketServer(server)
                         {
                             if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN)
                             {
-                                client.ws.send(JSON.stringify(data));
+                                client.ws.send(forwardStr);
                             }
                         });
                     }
@@ -5582,20 +5701,6 @@ module.exports = {
 return module.exports;
 })({ exports: {} }, {});
 
-// ==================== [Main: server.js] ====================
-// 変更日時：2026年11月19日 18時46分
-// WebRTC Signaling Server エントリポイント (モジュール分割リファクタリング版)
-// 【AI厳守ルール】本ファイルまたは ./modules/*.js を変更した際は、必ず `node scripts/bundle_server_for_github.js` を実行し、
-// `server/server_single_for_github.js` に最新の変更内容を完全上書き反映すること（詳細は「docs/サーバー更新指示書.txt」参照）。
-// 構成モジュール:
-//  - ./modules/stateStore.js          : セッション・オフラインキュー・FCMトークン・非同期デバウンス暗号化ストア
-//  - ./modules/pushAndMail.js         : Firebase Admin FCMプッシュ送信・GAS/SMTPメール送信
-//  - ./modules/chatRelayService.js    : HTTP/WS共通のE2EEチャット・既読・復号エラー中継サービス
-//  - ./modules/httpAuthRoutes.js      : 2段階認証OTP・セッション更新/再バインド・FCM登録API
-//  - ./modules/httpKarexAuthRoutes.js : KareX Firebase Custom Token ＆ Supabase User JWT 発行API
-//  - ./modules/httpVaultRoutes.js     : 認証必須Vaultプロキシ・鍵ラップシークレット配布API
-//  - ./modules/httpChatAndFileRoutes.js: チャット保留取得・既読・メッセージ送信・暗号化ファイル転送API
-//  - ./modules/wsSignaling.js         : WebSocket P2P通話シグナリング ＆ E2EEチャット中継
 
 const http = require('http');
 const { ipConnectionTracker, enforceMapSizeCap, resolveClientIp, flushAllStoresSync, flushAllStoresAsync, sendJson } = __requireModule('./modules/stateStore');
