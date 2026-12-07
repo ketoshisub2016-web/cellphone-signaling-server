@@ -1,4 +1,4 @@
-// 変更日時：2026年12月05日 10時51分
+// 変更日時：2026年12月07日 12時27分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -9,7 +9,7 @@ function __requireModule(name) { return __internalModules[name]; }
 
 // ==================== [Module: ./modules/stateStore.js] ====================
 __internalModules['./modules/stateStore'] = (function(module, exports) {
-// 変更日時：2026年11月30日 14時25分
+// 変更日時：2026年12月07日 12時30分
 // [サーバーモジュール] セッション・オフラインキュー・FCMトークン・レート制限・非同期デバウンス暗号化ストア
 
 const crypto = require('crypto');
@@ -603,13 +603,48 @@ function createEncryptedMapStore({
     return handle;
 }
 
+// 猶予期間付き失効エントリ(数値 or { after, until })の正規化共通ヘルパー
+function normalizeRevokedEntry(val)
+{
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0)
+    {
+        return val;
+    }
+    if (val && typeof val === 'object')
+    {
+        const after = Number(val.after);
+        const until = Number(val.until);
+        if (Number.isFinite(after) && Number.isFinite(until) && until > 0)
+        {
+            return { after, until };
+        }
+    }
+    return null;
+}
+
+function getRevokedEntryBounds(val)
+{
+    if (typeof val === 'number' && Number.isFinite(val))
+    {
+        return { after: 0, until: val };
+    }
+    if (val && typeof val === 'object')
+    {
+        return { after: Number(val.after) || 0, until: Number(val.until) || 0 };
+    }
+    return { after: 0, until: 0 };
+}
+
 // 11種の永続ストア宣言
 const revokedTokensPersistence = createEncryptedMapStore({
     label: 'Revoked Token Store',
     map: revokedTokens,
     filePath: REVOKED_TOKENS_FILE,
-    filterSaveEntry: (k, exp, now) => exp > now,
-    acceptLoadEntry: Object.assign((k, exp, now) => Number(exp) > now, { transform: v => Number(v) }),
+    filterSaveEntry: (k, entry, now) => getRevokedEntryBounds(entry).until > now,
+    acceptLoadEntry: Object.assign(
+        (k, entry, now) => getRevokedEntryBounds(entry).until > now,
+        { transform: v => normalizeRevokedEntry(v) || 0 }
+    ),
     supabaseMirror: { recordId: 'cp_srv_revoked_tokens_v1', tag: 'srv_revoked' }
 });
 
@@ -750,7 +785,8 @@ async function ensureRemoteStoresLoaded()
                 {
                     if (!targetMap.has(k) && acceptFn(k, v))
                     {
-                        targetMap.set(k, label === '失効トークン' ? Number(v) : v);
+                        const val = label === '失効トークン' ? (normalizeRevokedEntry(v) || 0) : v;
+                        targetMap.set(k, val);
                         count++;
                     }
                 }
@@ -765,7 +801,7 @@ async function ensureRemoteStoresLoaded()
             const now = Date.now();
             const resavePhone = mergeRemoteEntries(phoneRes.value, phoneStore, (k, v) => Boolean(v), () => phoneStorePersistence.flushSync(), '端末登録');
             const resaveSecrets = mergeRemoteEntries(secretsRes.value, vaultSecretsStore, (k, v) => Boolean(v), () => vaultSecretsPersistence.flushSync(), 'Vaultシークレット');
-            const resaveRevoked = mergeRemoteEntries(revokedRes.value, revokedTokens, (k, v) => Number(v) > now, null, '失効トークン');
+            const resaveRevoked = mergeRemoteEntries(revokedRes.value, revokedTokens, (k, v) => getRevokedEntryBounds(v).until > now, null, '失効トークン');
             const resaveReads = readsRes.ok ? mergeRemoteEntries(
                 readsRes.value,
                 offlineReadQueue,
@@ -796,6 +832,41 @@ async function ensureRemoteStoresLoaded()
     })();
 
     return await remoteLoadPromise;
+}
+
+// 認証系API共通: Supabase有効時のリモート復元未完了は503でFail-Closed遮断 (VULN-17是正)
+async function requireRemoteAuthStoresReady(res)
+{
+    const loaded = await ensureRemoteStoresLoaded();
+    if (isSupabaseServiceReady() && !loaded)
+    {
+        sendJson(res, 503, { success: false, error: '認証ストアを一時復元中のため、少し待ってから再試行してください' });
+        return false;
+    }
+    return true;
+}
+
+// ECDSA-SHA256 署名検証の共通ヘルパー
+function verifyEcdsaSignature(rawPubKey, candidateMessages, signatureB64)
+{
+    try
+    {
+        const cleanPub = String(rawPubKey || '').trim().replace(/\s+/g, '');
+        if (!cleanPub || !signatureB64) { return false; }
+        const pem = `-----BEGIN PUBLIC KEY-----\n${cleanPub}\n-----END PUBLIC KEY-----`;
+        const sigBuf = Buffer.from(signatureB64, 'base64');
+        const list = Array.isArray(candidateMessages) ? candidateMessages : [candidateMessages];
+        return list.some(msg =>
+        {
+            const verifier = crypto.createVerify('SHA256');
+            verifier.update(msg);
+            return verifier.verify(pem, sigBuf);
+        });
+    }
+    catch (e)
+    {
+        return false;
+    }
 }
 
 async function getOrCreateVaultSecretB64(email)
@@ -922,67 +993,99 @@ function markTokenRefreshed(token, graceMs = 5 * 60 * 1000)
 function isTokenAlreadyRefreshed(token)
 {
     if (!token || typeof token !== 'string') { return false; }
-    const exp = refreshedTokens.get(sha256(token));
-    return Boolean(exp && exp > Date.now());
+    const now = Date.now();
+    const tokenHash = sha256(token);
+    const exp = refreshedTokens.get(tokenHash);
+    if (exp && exp > now) { return true; }
+    // 再起動後も5分猶予中・更新済みトークンの再回転を遮断 (VULN-18是正)
+    const revEntry = revokedTokens.get(tokenHash);
+    return Boolean(revEntry && getRevokedEntryBounds(revEntry).until > now);
+}
+
+function isRevokedEntryActive(entry, now)
+{
+    const bounds = getRevokedEntryBounds(entry);
+    return bounds.until > now && now >= bounds.after;
 }
 
 function isTokenRevoked(token, jti = '')
 {
     if (!token || typeof token !== 'string') { return true; }
     const now = Date.now();
-    const exp = revokedTokens.get(sha256(token));
-    if (exp && exp > now) { return true; }
-    if (jti)
-    {
-        const jtiExp = revokedTokens.get(`jti:${jti}`);
-        if (jtiExp && jtiExp > now) { return true; }
-    }
+    if (isRevokedEntryActive(revokedTokens.get(sha256(token)), now)) { return true; }
+    if (jti && isRevokedEntryActive(revokedTokens.get(`jti:${jti}`), now)) { return true; }
     return false;
+}
+
+function pruneAndSaveRevokedTokens(nowTime)
+{
+    for (const [k, entry] of revokedTokens.entries())
+    {
+        if (getRevokedEntryBounds(entry).until < nowTime) { revokedTokens.delete(k); }
+    }
+    enforceMapSizeCap(revokedTokens, 20000);
+    saveRevokedTokens();
+    saveSessions();
+}
+
+function extractVerifiedSt1Payload(token)
+{
+    if (!token || typeof token !== 'string' || !token.startsWith('st1.')) { return null; }
+    try
+    {
+        const parts = token.split('.');
+        if (parts.length !== 3 || !verifyStatelessSignature(parts[1], parts[2])) { return null; }
+        return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    }
+    catch (e)
+    {
+        return null;
+    }
 }
 
 function revokeSessionToken(token, graceMs = 0)
 {
     if (!token || typeof token !== 'string') { return; }
+    const nowTime = Date.now();
+    const maxAllowedExp = nowTime + SESSION_DURATION_MS;
+    const tokenHash = sha256(token);
+    const payload = extractVerifiedSt1Payload(token);
+    const revokedJti = (payload && typeof payload.jti === 'string' && payload.jti) ? payload.jti : '';
+    const rawExp = payload ? Number(payload.exp) || maxAllowedExp : maxAllowedExp;
+    const jtiExp = Math.min(Math.max(rawExp, nowTime + 60000), maxAllowedExp);
+
     if (graceMs > 0)
     {
-        const graceExp = Date.now() + graceMs;
+        const graceExp = nowTime + graceMs;
         const s = activeSessions.get(token);
         if (s && s.expiresAt > graceExp) { s.expiresAt = graceExp; }
-        setTimeout(() => { revokeSessionToken(token, 0); }, graceMs);
+        const existingHash = revokedTokens.get(tokenHash);
+        if (typeof existingHash !== 'number' || existingHash <= nowTime)
+        {
+            revokedTokens.set(tokenHash, { after: graceExp, until: maxAllowedExp });
+        }
+        if (revokedJti)
+        {
+            const existingJti = revokedTokens.get(`jti:${revokedJti}`);
+            if (typeof existingJti !== 'number' || existingJti <= nowTime)
+            {
+                revokedTokens.set(`jti:${revokedJti}`, { after: graceExp, until: jtiExp });
+            }
+        }
+        pruneAndSaveRevokedTokens(nowTime);
+        const timer = setTimeout(() => { revokeSessionToken(token, 0); }, graceMs);
+        if (typeof timer.unref === 'function') { timer.unref(); }
         return;
     }
 
-    const nowTime = Date.now();
-    const maxAllowedExp = nowTime + SESSION_DURATION_MS;
-    revokedTokens.set(sha256(token), maxAllowedExp);
-    let revokedJti = '';
-    if (token.startsWith('st1.'))
+    revokedTokens.set(tokenHash, maxAllowedExp);
+    if (revokedJti)
     {
-        try
-        {
-            const parts = token.split('.');
-            if (parts.length === 3 && verifyStatelessSignature(parts[1], parts[2]))
-            {
-                const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-                if (payload && typeof payload.jti === 'string' && payload.jti)
-                {
-                    revokedJti = payload.jti;
-                    const rawExp = Number(payload.exp) || maxAllowedExp;
-                    revokedTokens.set(`jti:${payload.jti}`, Math.min(Math.max(rawExp, nowTime + 60000), maxAllowedExp));
-                }
-            }
-        }
-        catch (e) {}
+        revokedTokens.set(`jti:${revokedJti}`, jtiExp);
     }
     activeSessions.delete(token);
     disconnectRevokedWebSockets(token, revokedJti);
-    for (const [k, vExp] of revokedTokens.entries())
-    {
-        if (vExp && vExp < nowTime) { revokedTokens.delete(k); }
-    }
-    enforceMapSizeCap(revokedTokens, 20000);
-    saveRevokedTokens();
-    saveSessions();
+    pruneAndSaveRevokedTokens(nowTime);
 }
 
 function createStatelessSessionToken(email, deviceUid, expiresAt, originCreatedAt = 0)
@@ -1514,6 +1617,8 @@ module.exports = {
     purgeVaultSecret,
     isRemoteStoresLoaded,
     ensureRemoteStoresLoaded,
+    requireRemoteAuthStoresReady,
+    verifyEcdsaSignature,
     isSupabaseServiceReady,
     supabaseServiceUpsert,
     supabaseServiceSelect,
@@ -2076,7 +2181,7 @@ return module.exports;
 
 // ==================== [Module: ./modules/httpAuthRoutes.js] ====================
 __internalModules['./modules/httpAuthRoutes'] = (function(module, exports) {
-// 変更日時：2026年11月30日 14時26分
+// 変更日時：2026年12月07日 12時32分
 // [サーバーモジュール] 二段階認証OTP・端末鍵認証・セッション管理・FCMデバイストークン登録HTTPルート
 
 const crypto = require('crypto');
@@ -2087,6 +2192,8 @@ const {
     phoneStore,
     savePhoneStore,
     ensureRemoteStoresLoaded,
+    requireRemoteAuthStoresReady,
+    verifyEcdsaSignature,
     isSupabaseServiceReady,
     fcmTokenStore,
     otpStore,
@@ -2156,29 +2263,6 @@ function isDeviceUidOwnedByAnotherEmail(deviceUid, email)
         }
     }
     return false;
-}
-
-// ECDSA P-256 公開鍵PEM署名検証の共通ヘルパー
-function verifyEcdsaSignature(rawPubKey, candidateMessages, signatureB64)
-{
-    try
-    {
-        const cleanPub = String(rawPubKey || '').trim().replace(/\s+/g, '');
-        if (!cleanPub || !signatureB64) { return false; }
-        const pem = `-----BEGIN PUBLIC KEY-----\n${cleanPub}\n-----END PUBLIC KEY-----`;
-        const sigBuf = Buffer.from(signatureB64, 'base64');
-        const list = Array.isArray(candidateMessages) ? candidateMessages : [candidateMessages];
-        return list.some(msg =>
-        {
-            const verifier = crypto.createVerify('SHA256');
-            verifier.update(msg);
-            return verifier.verify(pem, sigBuf);
-        });
-    }
-    catch (e)
-    {
-        return false;
-    }
 }
 
 // セッショントークン発行・メモリ登録・保存の共通ヘルパー
@@ -2358,17 +2442,6 @@ function hasValidEmailSession(sessionToken, deviceUid, emailHash)
     return Boolean(sessEmailHash && sessEmailHash === emailHash);
 }
 
-async function requireRemoteAuthStoresReady(res)
-{
-    const loaded = await ensureRemoteStoresLoaded();
-    if (isSupabaseServiceReady() && !loaded)
-    {
-        sendJson(res, 503, { success: false, error: '認証ストアを一時復元中のため、少し待ってから再試行してください' });
-        return false;
-    }
-    return true;
-}
-
 function verifyOtpKeyOwnershipProof(email, deviceUid, inputCode, body)
 {
     const devicePubKey = (body.devicePubKey || '').trim();
@@ -2378,7 +2451,8 @@ function verifyOtpKeyOwnershipProof(email, deviceUid, inputCode, body)
 
     if (!signature)
     {
-        if (process.env.REQUIRE_OTP_KEY_PROOF === 'true')
+        const requireOtpKeyProof = (process.env.REQUIRE_OTP_KEY_PROOF || 'true').trim().toLowerCase() !== 'false';
+        if (requireOtpKeyProof)
         {
             return { ok: false, status: 400, error: '端末鍵の電子署名証明(signature)が必要です' };
         }
@@ -2443,6 +2517,7 @@ async function handleAuthRoutes(req, res, url)
     // [API 0] 動的TURN資格情報取得: GET /api/turn/credentials
     if (req.method === 'GET' && pathname === '/api/turn/credentials')
     {
+        if (!(await requireRemoteAuthStoresReady(res))) { return true; }
         const token = extractBearerToken(req);
         const deviceUid = String(req.headers['x-device-uid'] || '').trim();
         if (!token || !isValidUidFormat(deviceUid) || !isValidSession(token, deviceUid, false))
@@ -2845,6 +2920,7 @@ async function handleAuthRoutes(req, res, url)
     // [API 2.5] ログアウト: POST /api/auth/logout
     if (req.method === 'POST' && url === '/api/auth/logout')
     {
+        await ensureRemoteStoresLoaded();
         const token = extractBearerToken(req);
         if (token && isValidSession(token, undefined, false))
         {
@@ -2863,6 +2939,7 @@ async function handleAuthRoutes(req, res, url)
     // [API 2.6] セッショントークン裏更新: POST /api/auth/refresh
     if (req.method === 'POST' && url === '/api/auth/refresh')
     {
+        if (!(await requireRemoteAuthStoresReady(res))) { return true; }
         const token = extractBearerToken(req);
         const deviceUid = (req.headers['x-device-uid'] || '').trim();
         if (token && isTokenAlreadyRefreshed(token))
@@ -2965,7 +3042,7 @@ async function handleAuthRoutes(req, res, url)
                 console.log(`[Session Auto-Heal] 登録端末のECDSA電子署名・UID一致によりセッション自己治癒更新を認可: ${maskEmail(email)} (UID: ${deviceUid})`);
             }
 
-            if (oldToken && !isTokenRevoked(oldToken))
+            if (oldToken && !isTokenRevoked(oldToken) && !isTokenAlreadyRefreshed(oldToken))
             {
                 existingSession = isValidSession(oldToken, deviceUid, false)
                     ? activeSessions.get(oldToken)
@@ -3017,6 +3094,7 @@ async function handleAuthRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const body = await parseJsonBody(req);
             const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
             const reqEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
@@ -3069,13 +3147,14 @@ return module.exports;
 
 // ==================== [Module: ./modules/httpKarexAuthRoutes.js] ====================
 __internalModules['./modules/httpKarexAuthRoutes'] = (function(module, exports) {
-// 変更日時：2026年11月27日 09時52分
-// [サーバーモジュール] KareX (second-onl) Firebase Custom Token ＆ Supabase User JWT 認証ブリッジAPI (SEC-14 / AUD-05 / AUD-09)
+// 変更日時：2026年12月07日 12時30分
+// [サーバーモジュール] KareX (second-onl) Firebase Custom Token ＆ Supabase User JWT 認証ブリッジAPI (SEC-14 / AUD-05 / AUD-09 / VULN-17)
 
 const crypto = require('crypto');
 const {
     KAREX_ALLOWED_EMAIL_HASHES,
     resolveKarexPairMapping,
+    requireRemoteAuthStoresReady,
     isValidSession,
     resolveActiveSession,
     extractBearerToken,
@@ -3181,6 +3260,7 @@ async function handleKarexAuthRoutes(req, res, url)
 
     try
     {
+        if (!(await requireRemoteAuthStoresReady(res))) { return true; }
         // ボディ読み込み前にBearerトークンを先行検証し、未認証5MB読込DoSを遮断
         const token = extractBearerToken(req);
         if (!token || !isValidSession(token, undefined, false))
@@ -3291,7 +3371,7 @@ return module.exports;
 
 // ==================== [Module: ./modules/httpVaultRoutes.js] ====================
 __internalModules['./modules/httpVaultRoutes'] = (function(module, exports) {
-// 変更日時：2026年11月19日 18時55分
+// 変更日時：2026年12月07日 12時30分
 // [サーバーモジュール] 認証必須アカウントVaultプロキシ・チャット差分チャンク保管・鍵ラップシークレット配布HTTPルート
 
 const {
@@ -3302,7 +3382,7 @@ const {
     saveChatChunkFallbackStore,
     getOrCreateVaultSecretB64,
     purgeVaultSecret,
-    ensureRemoteStoresLoaded,
+    requireRemoteAuthStoresReady,
     isSupabaseServiceReady,
     supabaseServiceUpsert,
     supabaseServiceSelect,
@@ -3326,9 +3406,10 @@ const CHUNK_ID_REGEX = /^20[2-9]\d-(?:0[1-9]|1[0-2])(?:_p[1-9]\d{0,2})?$/;
 const chunkWriteRateMap = new Map();
 const chunkBatchRateMap = new Map();
 
-// AUD-09是正: ボディ読み込み前にBearerトークンの有効性を先行検証し、未認証での10MB/6MB読込DoSを完全遮断
-function preAuthenticateBearer(req, res)
+// AUD-09 & VULN-17是正: リモート失効ストア復元完了を確認した上でBearerトークンを先行検証
+async function preAuthenticateBearer(req, res)
 {
+    if (!(await requireRemoteAuthStoresReady(res))) { return false; }
     const token = extractBearerToken(req);
     if (!token || !isValidSession(token, undefined, false))
     {
@@ -3527,6 +3608,7 @@ async function handleChatChunkIndexGet(req, res, parsedUrl)
 {
     try
     {
+        if (!(await requireRemoteAuthStoresReady(res))) { return; }
         const reqEmail = parsedUrl.searchParams.get('email') || '';
         const reqDeviceUid = parsedUrl.searchParams.get('deviceUid') || '';
         const auth = authenticateVaultRequest(req, res, reqEmail, reqDeviceUid);
@@ -3548,7 +3630,7 @@ async function handleChatChunkPost(req, res)
 {
     try
     {
-        if (!preAuthenticateBearer(req, res)) { return; }
+        if (!(await preAuthenticateBearer(req, res))) { return; }
         const body = await parseJsonBody(req, MAX_CHUNK_PAYLOAD_BYTES + MAX_CHUNK_INDEX_BYTES + 16384);
         const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
         if (!auth) { return; }
@@ -3604,7 +3686,7 @@ async function handleChatChunkBatchPost(req, res)
 {
     try
     {
-        if (!preAuthenticateBearer(req, res)) { return; }
+        if (!(await preAuthenticateBearer(req, res))) { return; }
         const body = await parseJsonBody(req, 256 * 1024);
         const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
         if (!auth) { return; }
@@ -3697,8 +3779,7 @@ async function handleVaultRoutes(req, res, url)
     {
         try
         {
-            if (!preAuthenticateBearer(req, res)) { return true; }
-            await ensureRemoteStoresLoaded();
+            if (!(await preAuthenticateBearer(req, res))) { return true; }
             const body = await parseJsonBody(req, 64 * 1024);
             const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
             if (!auth) { return true; }
@@ -3743,8 +3824,7 @@ async function handleVaultRoutes(req, res, url)
     {
         try
         {
-            if (!preAuthenticateBearer(req, res)) { return true; }
-            await ensureRemoteStoresLoaded();
+            if (!(await preAuthenticateBearer(req, res))) { return true; }
             const body = await parseJsonBody(req, 64 * 1024);
             const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
             if (!auth) { return true; }
@@ -3783,8 +3863,7 @@ async function handleVaultRoutes(req, res, url)
     {
         try
         {
-            if (!preAuthenticateBearer(req, res)) { return true; }
-            await ensureRemoteStoresLoaded();
+            if (!(await preAuthenticateBearer(req, res))) { return true; }
             const body = await parseJsonBody(req, MAX_VAULT_PAYLOAD_BYTES + 8192);
             const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
             if (!auth) { return true; }
@@ -3839,7 +3918,7 @@ async function handleVaultRoutes(req, res, url)
     {
         try
         {
-            await ensureRemoteStoresLoaded();
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const reqEmail = parsedUrl.searchParams.get('email') || '';
             const reqDeviceUid = parsedUrl.searchParams.get('deviceUid') || '';
             const vaultType = (parsedUrl.searchParams.get('vaultType') || 'account').trim().toLowerCase();
@@ -3899,7 +3978,7 @@ async function handleVaultRoutes(req, res, url)
     {
         try
         {
-            if (!preAuthenticateBearer(req, res)) { return true; }
+            if (!(await preAuthenticateBearer(req, res))) { return true; }
             const body = await parseJsonBody(req, 64 * 1024);
             const auth = authenticateVaultRequest(req, res, body.email, body.deviceUid);
             if (!auth) { return true; }
@@ -3944,7 +4023,7 @@ return module.exports;
 
 // ==================== [Module: ./modules/httpChatAndFileRoutes.js] ====================
 __internalModules['./modules/httpChatAndFileRoutes'] = (function(module, exports) {
-// 変更日時：2026年12月03日 11時05分
+// 変更日時：2026年12月07日 12時32分
 // [サーバーモジュール] チャット保留取得・既読・メッセージ送信・暗号化ファイル転送・プロフィールHTTPルート
 
 const crypto = require('crypto');
@@ -3967,7 +4046,10 @@ const {
     saveAttachmentAcls,
     profileStore,
     saveProfiles,
-    ensureRemoteStoresLoaded,
+    phoneStore,
+    requireRemoteAuthStoresReady,
+    verifyEcdsaSignature,
+    sha256,
     isSupabaseServiceReady,
     supabaseServiceUpsert,
     supabaseServiceSelect,
@@ -3982,7 +4064,45 @@ const {
 
 const UPLOAD_DIR = path.join(SERVER_DIR, 'uploads');
 const backupRateLimitMap = new Map();
+const profileReadRateMap = new Map();
 const inFlightUploadsByUid = new Map();
+
+function isProfileReadRateLimited(uid, maxPerMinute)
+{
+    if (!uid) { return true; }
+    const now = Date.now();
+    const rec = profileReadRateMap.get(uid);
+    if (!rec || now - rec.windowStart > 60000)
+    {
+        enforceMapSizeCap(profileReadRateMap, 2000);
+        profileReadRateMap.set(uid, { windowStart: now, count: 1 });
+        return false;
+    }
+    rec.count += 1;
+    return rec.count > maxPerMinute;
+}
+
+function verifyProfileUpdateSignatureOnServer(token, userId, name, avatarHash, timestamp, signature, signatureV2)
+{
+    const sess = resolveActiveSession(token);
+    const sessEmail = (sess?.email || '').trim().toLowerCase();
+    const regRec = sessEmail ? phoneStore.get(sessEmail) : null;
+    const regPub = regRec?.devicePubKey ? regRec.devicePubKey.trim().replace(/\s+/g, '') : '';
+    if (!regPub || regRec?.deviceUid !== userId)
+    {
+        return true;
+    }
+    if (signatureV2)
+    {
+        const nameDigest = name ? sha256(name) : '';
+        return verifyEcdsaSignature(regPub, `PROFILE_SIG_V2:${userId}:${nameDigest}:${avatarHash}:${timestamp}`, signatureV2);
+    }
+    if (signature)
+    {
+        return verifyEcdsaSignature(regPub, `PROFILE_SIG:${userId}:${avatarHash}:${timestamp}`, signature);
+    }
+    return false;
+}
 
 function toPublicProfilePayload(prof, unchanged = null)
 {
@@ -4069,7 +4189,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
-            await ensureRemoteStoresLoaded();
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const targetUserId = (parsedReqUrl.searchParams.get('userId') || '').trim();
             const token = extractBearerToken(req);
 
@@ -4112,7 +4232,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
-            await ensureRemoteStoresLoaded();
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const headerToken = extractBearerToken(req);
             if (headerToken && !isValidSession(headerToken, undefined, false))
             {
@@ -4169,7 +4289,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
-            await ensureRemoteStoresLoaded();
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const headerToken = extractBearerToken(req);
             if (headerToken && !isValidSession(headerToken, undefined, false))
             {
@@ -4200,6 +4320,10 @@ async function handleChatAndFileRoutes(req, res, url)
                 if (isChatSendRateLimited(fromUserId))
                 {
                     return sendJson(res, 429, { success: false, error: '送信頻度が高すぎます' });
+                }
+                if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))
+                {
+                    return sendJson(res, 400, { success: false, error: '指定された宛先ユーザーが存在しません' });
                 }
                 relayChatDecryptError(fromUserId, targetUserId, data.messageId);
                 return sendJson(res, 200, { success: true });
@@ -4244,6 +4368,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const token = extractBearerToken(req);
             if (!token || !isValidSession(token))
             {
@@ -4379,6 +4504,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const token = extractBearerToken(req);
             if (!token || !isValidSession(token))
             {
@@ -4455,6 +4581,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const token = extractBearerToken(req);
             if (!token || !isValidSession(token))
             {
@@ -4522,6 +4649,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const userId = (parsedReqUrl.searchParams.get('userId') || '').trim();
             const token = extractBearerToken(req);
 
@@ -4584,6 +4712,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const token = extractBearerToken(req);
             if (!token || !isValidSession(token, undefined, false))
             {
@@ -4624,6 +4753,11 @@ async function handleChatAndFileRoutes(req, res, url)
             {
                 return sendJson(res, 413, { success: false, error: 'アバターデータサイズが上限(512KB)を超えています' });
             }
+            if (!verifyProfileUpdateSignatureOnServer(token, userId, name, avatarHash, timestamp, signature, signatureV2))
+            {
+                console.warn(`[Security Block] プロフィール更新のECDSA署名不正または欠落を遮断: uid=${userId}`);
+                return sendJson(res, 401, { success: false, error: 'プロフィール電子署名が不正または未付与です' });
+            }
 
             const existing = profileStore.get(userId) || {};
             const profileData = {
@@ -4654,6 +4788,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const token = extractBearerToken(req);
             if (!token || !isValidSession(token, undefined, false))
             {
@@ -4672,6 +4807,10 @@ async function handleChatAndFileRoutes(req, res, url)
             if (!requesterUid || !isValidSession(token, requesterUid))
             {
                 return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
+            }
+            if (isProfileReadRateLimited(`batch:${requesterUid}`, 20))
+            {
+                return sendJson(res, 429, { success: false, error: 'プロフィール一括取得頻度が高すぎます' });
             }
 
             const result = {};
@@ -4702,6 +4841,7 @@ async function handleChatAndFileRoutes(req, res, url)
     {
         try
         {
+            if (!(await requireRemoteAuthStoresReady(res))) { return true; }
             const token = extractBearerToken(req);
             const targetUid = (parsedReqUrl.searchParams.get('userId') || '').trim();
             const session = resolveActiveSession(token);
@@ -4714,6 +4854,10 @@ async function handleChatAndFileRoutes(req, res, url)
             if (!isValidUidFormat(targetUid))
             {
                 return sendJson(res, 400, { success: false, error: '無効なユーザーID指定です' });
+            }
+            if (isProfileReadRateLimited(`get:${requesterUid}`, 60))
+            {
+                return sendJson(res, 429, { success: false, error: 'プロフィール取得頻度が高すぎます' });
             }
 
             const prof = profileStore.get(targetUid);
@@ -4784,7 +4928,7 @@ return module.exports;
 
 // ==================== [Module: ./modules/wsSignaling.js] ====================
 __internalModules['./modules/wsSignaling'] = (function(module, exports) {
-// 変更日時：2026年12月03日 11時06分
+// 変更日時：2026年12月07日 12時30分
 // [サーバーモジュール] WebSocket P2P通話シグナリング ＆ E2EEチャット・既読リアルタイム中継
 
 const WebSocket = require('ws');
@@ -4808,6 +4952,7 @@ const {
     markOfflineReadsDelivered,
     isRemoteStoresLoaded,
     ensureRemoteStoresLoaded,
+    isSupabaseServiceReady,
     isChatSendRateLimited
 } = __requireModule('./modules/stateStore');
 const { sendIncomingCallPush } = __requireModule('./modules/pushAndMail');
@@ -4956,7 +5101,13 @@ function setupWebSocketServer(server)
             {
                 if (!isRemoteStoresLoaded())
                 {
-                    await ensureRemoteStoresLoaded();
+                    const loaded = await ensureRemoteStoresLoaded();
+                    if (isSupabaseServiceReady() && !loaded)
+                    {
+                        console.warn('[Security Block] Supabase復元未完了のためWebSocket通信を保留切断(1013)');
+                        ws.close(1013, 'Auth store syncing, try again');
+                        return;
+                    }
                 }
                 if (message.length > 512 * 1024)
                 {
