@@ -1,8 +1,16 @@
-
+// 変更日時：2026年12月07日 13時06分
+// ============================================================================
+// GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
+// 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
+// ※ server/server.js または server/modules/*.js 変更時に自動上書き生成されます
+// ============================================================================
 const __internalModules = {};
 function __requireModule(name) { return __internalModules[name]; }
 
+// ==================== [Module: ./modules/stateStore.js] ====================
 __internalModules['./modules/stateStore'] = (function(module, exports) {
+// 変更日時：2026年12月07日 12時30分
+// [サーバーモジュール] セッション・オフラインキュー・FCMトークン・レート制限・非同期デバウンス暗号化ストア
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -407,7 +415,8 @@ async function supabaseServiceUpsert(recordId, tagNickname, payloadStr)
                 'Content-Type': 'application/json',
                 'Prefer': 'resolution=merge-duplicates'
             },
-            body: JSON.stringify({ id: recordId, nickname: tagNickname, photoUrl: payloadStr })
+            body: JSON.stringify({ id: recordId, nickname: tagNickname, photoUrl: payloadStr }),
+            signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
         });
         if (!resp.ok)
         {
@@ -472,7 +481,8 @@ async function supabaseServiceScrub(recordId, safePlaceholder = '')
                 headers: {
                     'apikey': SUPABASE_SERVICE_ROLE_KEY,
                     'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`
-                }
+                },
+                signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
             });
             return resp.ok;
         }
@@ -1223,6 +1233,12 @@ function resolveClientIp(req)
     return forwardedIps[idx] || remoteIp;
 }
 
+function isAllowedBotTargetUid(uid)
+{
+    if (process.env.ALLOW_BOT_PEER === 'false') { return false; }
+    return typeof uid === 'string' && /^bot_[a-zA-Z0-9_]{3,30}$/.test(uid.trim());
+}
+
 function isKnownTargetUid(uid)
 {
     if (!isValidUidFormat(uid)) { return false; }
@@ -1579,6 +1595,7 @@ module.exports = {
     wsIpConnectionCount,
     enforceMapSizeCap,
     isValidUidFormat,
+    isAllowedBotTargetUid,
     isKnownTargetUid,
     resolveClientIp,
     maskEmail,
@@ -2547,7 +2564,7 @@ async function handleAuthRoutes(req, res, url)
         let email = '';
         try
         {
-            const body = await parseJsonBody(req);
+            const body = await parseJsonBody(req, 32 * 1024);
             email = (body.email || '').trim().toLowerCase();
             if (!email)
             {
@@ -2673,7 +2690,7 @@ async function handleAuthRoutes(req, res, url)
         try
         {
             if (!(await requireRemoteAuthStoresReady(res))) { return true; }
-            const body = await parseJsonBody(req);
+            const body = await parseJsonBody(req, 32 * 1024);
             const email = (body.email || '').trim().toLowerCase();
             const deviceUid = (body.deviceUid || '').trim();
             const devicePubKey = (body.devicePubKey || '').trim();
@@ -2760,7 +2777,7 @@ async function handleAuthRoutes(req, res, url)
         try
         {
             if (!(await requireRemoteAuthStoresReady(res))) { return true; }
-            const body = await parseJsonBody(req);
+            const body = await parseJsonBody(req, 32 * 1024);
             const email = (body.email || '').trim().toLowerCase();
             const inputCode = (body.code || '').trim();
 
@@ -2854,7 +2871,7 @@ async function handleAuthRoutes(req, res, url)
         try
         {
             if (!(await requireRemoteAuthStoresReady(res))) { return true; }
-            const body = await parseJsonBody(req);
+            const body = await parseJsonBody(req, 32 * 1024);
             const email = (body.email || '').trim().toLowerCase();
             const deviceUid = (body.deviceUid || '').trim();
             const devicePubKey = (body.devicePubKey || '').trim();
@@ -2983,7 +3000,7 @@ async function handleAuthRoutes(req, res, url)
         try
         {
             if (!(await requireRemoteAuthStoresReady(res))) { return true; }
-            const body = await parseJsonBody(req);
+            const body = await parseJsonBody(req, 32 * 1024);
             const email = (body.email || '').trim().toLowerCase();
             const deviceUid = (body.deviceUid || '').trim();
             const oldToken = extractBearerToken(req) || (body.sessionToken || '').trim();
@@ -3102,7 +3119,7 @@ async function handleAuthRoutes(req, res, url)
         try
         {
             if (!(await requireRemoteAuthStoresReady(res))) { return true; }
-            const body = await parseJsonBody(req);
+            const body = await parseJsonBody(req, 32 * 1024);
             const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
             const reqEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
             const fcmToken = typeof body.fcmToken === 'string' ? body.fcmToken.trim() : '';
@@ -4077,7 +4094,10 @@ module.exports = { handleVaultRoutes };
 return module.exports;
 })({ exports: {} }, {});
 
+// ==================== [Module: ./modules/httpChatAndFileRoutes.js] ====================
 __internalModules['./modules/httpChatAndFileRoutes'] = (function(module, exports) {
+// 変更日時：2026年12月07日 12時32分
+// [サーバーモジュール] チャット保留取得・既読・メッセージ送信・暗号化ファイル転送・プロフィールHTTPルート
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -4089,6 +4109,7 @@ const {
     attachmentAclStore,
     enforceMapSizeCap,
     isValidUidFormat,
+    isAllowedBotTargetUid,
     isKnownTargetUid,
     isValidSession,
     resolveActiveSession,
@@ -4312,7 +4333,7 @@ async function handleChatAndFileRoutes(req, res, url)
                 return sendJson(res, 429, { success: false, error: '既読通知の送信頻度が高すぎます' });
             }
             // 相手が再起動後未アクセス・一時ログアウト状態でも正規UID形式なら既読キューへ受理
-            if (!isValidUidFormat(targetUserId) && !targetUserId.startsWith('bot_'))
+            if (!isValidUidFormat(targetUserId) && !isAllowedBotTargetUid(targetUserId))
             {
                 return sendJson(res, 400, { success: false, error: '指定された宛先ユーザーが存在しません' });
             }
@@ -4376,7 +4397,7 @@ async function handleChatAndFileRoutes(req, res, url)
                 {
                     return sendJson(res, 429, { success: false, error: '送信頻度が高すぎます' });
                 }
-                if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))
+                if (!isKnownTargetUid(targetUserId) && !isAllowedBotTargetUid(targetUserId))
                 {
                     return sendJson(res, 400, { success: false, error: '指定された宛先ユーザーが存在しません' });
                 }
@@ -4397,7 +4418,7 @@ async function handleChatAndFileRoutes(req, res, url)
             {
                 return sendJson(res, 429, { success: false, error: 'メッセージ送信頻度が高すぎます' });
             }
-            if (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_'))
+            if (!isKnownTargetUid(targetUserId) && !isAllowedBotTargetUid(targetUserId))
             {
                 return sendJson(res, 400, { success: false, error: '指定された宛先ユーザーが存在しません' });
             }
@@ -4483,6 +4504,14 @@ async function handleChatAndFileRoutes(req, res, url)
                 }
             });
             req.on('aborted', cleanupIncompleteFile);
+            req.on('error', () =>
+            {
+                cleanupIncompleteFile();
+                if (!res.headersSent)
+                {
+                    sendJson(res, 400, { success: false, error: 'アップロード通信が中断されました' });
+                }
+            });
 
             req.on('data', (chunk) =>
             {
@@ -5005,6 +5034,7 @@ const {
     wsIpConnectionCount,
     enforceMapSizeCap,
     isValidUidFormat,
+    isAllowedBotTargetUid,
     isKnownTargetUid,
     resolveClientIp,
     extractTokenJti,
@@ -5217,9 +5247,10 @@ function setupWebSocketServer(server)
                         return;
                     }
                 }
-                if (message.length > 512 * 1024)
+                const maxMsgBytes = (currentUserId || ws.userId) ? (512 * 1024) : (16 * 1024);
+                if (message.length > maxMsgBytes)
                 {
-                    console.warn(`[Security Block] 許容サイズ(512KB)超過のWebSocketパケットを遮断: size=${message.length}`);
+                    console.warn(`[Security Block] 許容サイズ(${maxMsgBytes}B)超過のWebSocketパケットを遮断: size=${message.length}`);
                     ws.close(1009, 'Message too big');
                     return;
                 }
@@ -5454,7 +5485,7 @@ function setupWebSocketServer(server)
                     const targetUserId = typeof (data.targetUserId || data.targetId) === 'string'
                         ? (data.targetUserId || data.targetId).trim()
                         : '';
-                    if (!targetUserId || (!isKnownTargetUid(targetUserId) && !targetUserId.startsWith('bot_')))
+                    if (!targetUserId || (!isKnownTargetUid(targetUserId) && !isAllowedBotTargetUid(targetUserId)))
                     {
                         console.warn(`[Security Block] 未登録または不正な宛先UIDへのWSチャットを遮断: target=${targetUserId}`);
                         return;
@@ -5502,7 +5533,7 @@ function setupWebSocketServer(server)
                     if (isChatSendRateLimited(regUid)) { return; }
                     const targetUserId = typeof (data.targetUserId || data.targetId) === 'string' ? (data.targetUserId || data.targetId).trim() : '';
                     // 再起動直後や相手ログアウト中でも正規UID形式なら既読キューへ受理
-                    if (!targetUserId || (!isValidUidFormat(targetUserId) && !targetUserId.startsWith('bot_'))) { return; }
+                    if (!targetUserId || (!isValidUidFormat(targetUserId) && !isAllowedBotTargetUid(targetUserId))) { return; }
 
                     const rawIds = Array.isArray(data.messageIds) ? data.messageIds : (Array.isArray(data.ids) ? data.ids : []);
                     relayChatReadReceipt({
@@ -5578,16 +5609,29 @@ function setupWebSocketServer(server)
                     }
 
                     const isCaller = Boolean(data.isCaller);
+                    const sigVer = (Number.isInteger(data.sigVer) && data.sigVer >= 1 && data.sigVer <= 10) ? data.sigVer : 1;
+                    const sigNonce = (typeof data.sigNonce === 'string' && /^[A-Za-z0-9+/=_-]{16,64}$/.test(data.sigNonce.trim()))
+                        ? data.sigNonce.trim()
+                        : '';
                     room.forEach((client) =>
                     {
                         if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN)
                         {
-                            client.ws.send(JSON.stringify({ type: 'joined', peerId: userId, isCaller }));
-                            ws.send(JSON.stringify({ type: 'joined', peerId: client.userId, isCaller: Boolean(client.isCaller) }));
+                            const toPeer = { type: 'joined', peerId: userId, isCaller, sigVer };
+                            if (sigNonce) { toPeer.sigNonce = sigNonce; }
+                            client.ws.send(JSON.stringify(toPeer));
+                            const toSelf = {
+                                type: 'joined',
+                                peerId: client.userId,
+                                isCaller: Boolean(client.isCaller),
+                                sigVer: client.sigVer || 1
+                            };
+                            if (client.sigNonce) { toSelf.sigNonce = client.sigNonce; }
+                            ws.send(JSON.stringify(toSelf));
                         }
                     });
 
-                    room.add({ ws, userId, isCaller });
+                    room.add({ ws, userId, isCaller, sigVer, sigNonce });
                     console.log(`[Join] Room: ${roomStr}, User: ${userId}, isCaller: ${isCaller}, Count: ${room.size}`);
                     return;
                 }
@@ -5662,11 +5706,25 @@ function setupWebSocketServer(server)
         };
 
         let wsMessageChain = Promise.resolve();
+        ws.pendingMessageCount = 0;
         ws.on('message', (message) =>
         {
+            if (ws.pendingMessageCount >= 200)
+            {
+                console.warn(`[WS DoS Block] 未処理キュー上限(200)超過のため切断: uid=${currentUserId || 'unknown'}`);
+                ws.terminate();
+                return;
+            }
+            if (ws.pendingMessageCount >= 100)
+            {
+                console.warn(`[WS DoS Block] 未処理キュー上限(100)超過のためメッセージを破棄: uid=${currentUserId || 'unknown'}`);
+                return;
+            }
+            ws.pendingMessageCount++;
             wsMessageChain = wsMessageChain
                 .then(() => handleWsMessage(message))
-                .catch((e) => { console.error('WS message chain error:', e.message); });
+                .catch((e) => { console.error('WS message chain error:', e.message); })
+                .finally(() => { ws.pendingMessageCount = Math.max(0, ws.pendingMessageCount - 1); });
         });
 
         let isCleanedUp = false;
@@ -5701,6 +5759,20 @@ module.exports = {
 return module.exports;
 })({ exports: {} }, {});
 
+// ==================== [Main: server.js] ====================
+// 変更日時：2026年11月19日 18時46分
+// WebRTC Signaling Server エントリポイント (モジュール分割リファクタリング版)
+// 【AI厳守ルール】本ファイルまたは ./modules/*.js を変更した際は、必ず `node scripts/bundle_server_for_github.js` を実行し、
+// `server/server_single_for_github.js` に最新の変更内容を完全上書き反映すること（詳細は「docs/サーバー更新指示書.txt」参照）。
+// 構成モジュール:
+//  - ./modules/stateStore.js          : セッション・オフラインキュー・FCMトークン・非同期デバウンス暗号化ストア
+//  - ./modules/pushAndMail.js         : Firebase Admin FCMプッシュ送信・GAS/SMTPメール送信
+//  - ./modules/chatRelayService.js    : HTTP/WS共通のE2EEチャット・既読・復号エラー中継サービス
+//  - ./modules/httpAuthRoutes.js      : 2段階認証OTP・セッション更新/再バインド・FCM登録API
+//  - ./modules/httpKarexAuthRoutes.js : KareX Firebase Custom Token ＆ Supabase User JWT 発行API
+//  - ./modules/httpVaultRoutes.js     : 認証必須Vaultプロキシ・鍵ラップシークレット配布API
+//  - ./modules/httpChatAndFileRoutes.js: チャット保留取得・既読・メッセージ送信・暗号化ファイル転送API
+//  - ./modules/wsSignaling.js         : WebSocket P2P通話シグナリング ＆ E2EEチャット中継
 
 const http = require('http');
 const { ipConnectionTracker, enforceMapSizeCap, resolveClientIp, flushAllStoresSync, flushAllStoresAsync, sendJson } = __requireModule('./modules/stateStore');
