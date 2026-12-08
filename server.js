@@ -1,4 +1,4 @@
-// 変更日時：2026年12月07日 13時06分
+// 変更日時：2026年12月08日 10時19分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -1324,14 +1324,16 @@ function buildChatDedupKey(fromUserId, targetUserId, data)
     return ivPart ? `${fromUserId}:${targetUserId}:${data.messageId}:${ivPart}` : `${fromUserId}:${targetUserId}:${data.messageId}`;
 }
 
-function upsertOfflineChatPacket(targetUserId, packet, logPrefix = 'Chat Queue')
+function upsertOfflineChatPacket(targetUserId, packet, logPrefix = 'Chat Queue', onlyModifyExisting = false)
 {
     if (!offlineMessageQueue.has(targetUserId))
     {
+        if (onlyModifyExisting) { return; }
         enforceMapSizeCap(offlineMessageQueue, 500);
         offlineMessageQueue.set(targetUserId, []);
     }
     const queue = offlineMessageQueue.get(targetUserId);
+    let modifiedExisting = false;
     if (packet.subType === 'unsend' && packet.targetMessageId)
     {
         for (let i = queue.length - 1; i >= 0; i--)
@@ -1339,6 +1341,7 @@ function upsertOfflineChatPacket(targetUserId, packet, logPrefix = 'Chat Queue')
             if ((queue[i].messageId === packet.targetMessageId || queue[i].targetMessageId === packet.targetMessageId) && queue[i].fromUserId === packet.fromUserId)
             {
                 queue.splice(i, 1);
+                modifiedExisting = true;
             }
         }
     }
@@ -1349,8 +1352,19 @@ function upsertOfflineChatPacket(targetUserId, packet, logPrefix = 'Chat Queue')
             if (queue[i].subType === 'edit' && queue[i].targetMessageId === packet.targetMessageId && queue[i].fromUserId === packet.fromUserId)
             {
                 queue.splice(i, 1);
+                modifiedExisting = true;
             }
         }
+    }
+
+    if (onlyModifyExisting)
+    {
+        if (modifiedExisting)
+        {
+            if (queue.length === 0) { offlineMessageQueue.delete(targetUserId); }
+            saveOfflineQueue();
+        }
+        return;
     }
 
     const existingIdx = packet.messageId
@@ -1520,7 +1534,7 @@ setInterval(() =>
     let revokedChanged = false;
     for (const [k, exp] of revokedTokens.entries())
     {
-        if (!exp || exp <= now)
+        if (!exp || getRevokedEntryBounds(exp).until <= now)
         {
             revokedTokens.delete(k);
             revokedChanged = true;
@@ -2119,9 +2133,13 @@ function relayEncryptedChatPacket({ fromUserId, targetUserId, pktType, rawData, 
         sentViaWs = true;
     }
 
-    if (!sentViaWs || isMutation)
+    if (!sentViaWs)
     {
         upsertOfflineChatPacket(targetUserId, safePacket, queueLogPrefix);
+    }
+    else if (isMutation)
+    {
+        upsertOfflineChatPacket(targetUserId, safePacket, queueLogPrefix, true);
     }
 
     if (!isKeyPacket && !alreadyProcessed)
@@ -4488,13 +4506,37 @@ async function handleChatAndFileRoutes(req, res, url)
             const cleanupIncompleteFile = () =>
             {
                 releaseQuotaOnce();
-                if (writeStream.writableEnded || writeStream.destroyed) { return; }
+                if (isAborted) { return; }
                 isAborted = true;
                 req.unpipe(writeStream);
-                writeStream.destroy();
-                try { if (fs.existsSync(savePath)) { fs.unlinkSync(savePath); } } catch (e) {}
+                const unlinkLater = () =>
+                {
+                    fs.promises.unlink(savePath).catch(() => {});
+                };
+                if (writeStream.closed)
+                {
+                    unlinkLater();
+                }
+                else
+                {
+                    writeStream.once('close', unlinkLater);
+                }
+                if (!writeStream.destroyed && !writeStream.writableEnded)
+                {
+                    writeStream.destroy();
+                }
                 console.warn(`[File Upload Aborted] クライアント切断による不完全ファイルを安全消去: ${fileId}`);
             };
+
+            req.setTimeout(60000, () =>
+            {
+                cleanupIncompleteFile();
+                if (!res.headersSent)
+                {
+                    sendJson(res, 408, { success: false, error: 'アップロードがタイムアウトしました' });
+                }
+                req.destroy();
+            });
 
             req.on('close', () =>
             {
@@ -5125,7 +5167,7 @@ function isCallInviteRateLimited(callerUid)
 function isAuthorizedCallRoomId(roomStr, requiredUidA, requiredUidB = '')
 {
     if (!roomStr || !/^[a-zA-Z0-9_]{10,128}$/.test(roomStr)) { return false; }
-    const extracted = roomStr.match(/(?:u_[a-zA-Z0-9]+|bot_[a-zA-Z0-9_]+)/g) || [];
+    const extracted = roomStr.match(/(?:u_[a-zA-Z0-9]+|bot_(?:(?!_(?:u|bot)_)[a-zA-Z0-9_])+)/g) || [];
     const uniqueUids = new Set(extracted);
     if (uniqueUids.size === 0 || uniqueUids.size > 2) { return false; }
     if (!uniqueUids.has(requiredUidA)) { return false; }
