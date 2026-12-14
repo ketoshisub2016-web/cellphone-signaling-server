@@ -1,4 +1,4 @@
-// 変更日時：2026年12月09日 22時27分
+// 変更日時：2026年12月14日 12時02分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -140,6 +140,7 @@ const PHONE_STORE_FILE = path.join(DATA_DIR, 'phone_store.json');
 const VAULT_SECRETS_FILE = path.join(DATA_DIR, 'vault_secrets.json');
 const VAULT_STORE_FILE = path.join(DATA_DIR, 'vault_store.json');
 const CHAT_CHUNKS_FILE = path.join(DATA_DIR, 'chat_chunks_store.json');
+const AUTH_NONCES_FILE = path.join(DATA_DIR, 'auth_nonces.json');
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -223,7 +224,7 @@ const otpStore = new Map();
 const activeSessions = new Map();
 const revokedTokens = new Map();
 const refreshedTokens = new Map();
-const seenAuthNonces = new Set();
+const seenAuthNonces = new Map();
 const seenCallInviteNonces = new Set();
 const emailOtpCooldownTracker = new Map();
 const chatSendRateLimitMap = new Map();
@@ -756,7 +757,17 @@ const attachmentAclsPersistence = createEncryptedMapStore({
 const profilesPersistence = createEncryptedMapStore({
     label: 'Profile Store',
     map: profileStore,
-    filePath: PROFILES_FILE
+    filePath: PROFILES_FILE,
+    supabaseMirror: { recordId: 'cp_srv_profiles_v1', tag: 'srv_prof' }
+});
+
+const authNoncesPersistence = createEncryptedMapStore({
+    label: 'Auth Nonces Store',
+    map: seenAuthNonces,
+    filePath: AUTH_NONCES_FILE,
+    filterSaveEntry: (k, exp, now) => Number.isFinite(exp) && exp > now,
+    acceptLoadEntry: (k, exp, now) => Number.isFinite(exp) && exp > now,
+    supabaseMirror: { recordId: 'cp_srv_auth_nonces_v1', tag: 'srv_nonces' }
 });
 
 const phoneStorePersistence = createEncryptedMapStore({
@@ -796,6 +807,7 @@ const saveOfflineReads = () => offlineReadsPersistence.save();
 const saveAttachmentAcls = () => attachmentAclsPersistence.save();
 const saveProfiles = () => profilesPersistence.save();
 const loadProfiles = () => profilesPersistence.load();
+const saveAuthNonces = () => authNoncesPersistence.save();
 const savePhoneStore = () => phoneStorePersistence.save();
 const loadPhoneStore = () => phoneStorePersistence.load();
 const saveVaultSecrets = () => vaultSecretsPersistence.save();
@@ -818,11 +830,13 @@ async function ensureRemoteStoresLoaded()
         let allSucceeded = false;
         try
         {
-            const [phoneRes, secretsRes, revokedRes, readsRes] = await Promise.all([
+            const [phoneRes, secretsRes, revokedRes, readsRes, profilesRes, noncesRes] = await Promise.all([
                 supabaseServiceSelectWithStatus('cp_srv_phone_store_v1'),
                 supabaseServiceSelectWithStatus('cp_srv_vault_secrets_v1'),
                 supabaseServiceSelectWithStatus('cp_srv_revoked_tokens_v1'),
-                supabaseServiceSelectWithStatus('cp_srv_offline_reads_v1')
+                supabaseServiceSelectWithStatus('cp_srv_offline_reads_v1'),
+                supabaseServiceSelectWithStatus('cp_srv_profiles_v1'),
+                supabaseServiceSelectWithStatus('cp_srv_auth_nonces_v1')
             ]);
 
             if (!phoneRes.ok || !secretsRes.ok || !revokedRes.ok)
@@ -865,6 +879,20 @@ async function ensureRemoteStoresLoaded()
                 () => offlineReadsPersistence.flushSync(),
                 '未配信既読'
             ) : false;
+            const resaveProfiles = profilesRes.ok ? mergeRemoteEntries(
+                profilesRes.value,
+                profileStore,
+                (k, v) => Boolean(v && typeof v === 'object' && v.userId),
+                () => profilesPersistence.flushSync(),
+                'プロフィール'
+            ) : false;
+            const resaveNonces = noncesRes.ok ? mergeRemoteEntries(
+                noncesRes.value,
+                seenAuthNonces,
+                (k, exp) => Number.isFinite(exp) && exp > now,
+                () => authNoncesPersistence.flushSync(),
+                '認証Nonce'
+            ) : false;
 
             allSucceeded = true;
             remoteLoadDone = true;
@@ -873,6 +901,8 @@ async function ensureRemoteStoresLoaded()
             if (resaveSecrets) { saveVaultSecrets(); }
             if (resaveRevoked) { saveRevokedTokens(); }
             if (resaveReads) { saveOfflineReads(); }
+            if (resaveProfiles) { saveProfiles(); }
+            if (resaveNonces) { saveAuthNonces(); }
             return true;
         }
         catch (e)
@@ -952,10 +982,12 @@ function recordAuthNonce(nonce)
     if (!nonce) { return; }
     if (seenAuthNonces.size >= 10000)
     {
-        const first = seenAuthNonces.values().next().value;
+        const first = seenAuthNonces.keys().next().value;
         if (first !== undefined) { seenAuthNonces.delete(first); }
     }
-    seenAuthNonces.add(nonce);
+    const expAt = Date.now() + AUTH_NONCE_TTL_MS;
+    seenAuthNonces.set(nonce, expAt);
+    saveAuthNonces();
     const timer = setTimeout(() => { seenAuthNonces.delete(nonce); }, AUTH_NONCE_TTL_MS);
     if (typeof timer.unref === 'function') { timer.unref(); }
 }
@@ -1688,6 +1720,16 @@ setInterval(() =>
     {
         if (!rec || rec.resetTime < now) { ipConnectionTracker.delete(ip); }
     }
+    let noncesChanged = false;
+    for (const [n, exp] of seenAuthNonces.entries())
+    {
+        if (!Number.isFinite(exp) || exp <= now)
+        {
+            seenAuthNonces.delete(n);
+            noncesChanged = true;
+        }
+    }
+    if (noncesChanged) { saveAuthNonces(); }
     for (const [pktKey, ts] of recentChatPacketIds.entries())
     {
         if (now - ts > 120000) { recentChatPacketIds.delete(pktKey); }
@@ -2197,12 +2239,18 @@ const { sendChatMessagePush, buildChatFcmPayload } = __requireModule('./modules/
 
 const WS_OPEN = 1;
 
-// 許可済み暗号化添付ファイルURLの形式検証
+// 許可済み暗号化添付ファイルURLの形式検証 (本番環境ではループバック許可を制限: VULN-45)
 function isTrustedAttachmentUrl(rawUrl)
 {
     if (typeof rawUrl !== 'string' || rawUrl.length > 512) { return false; }
-    return /^https:\/\/cellphone-signaling-server\.onrender\.com\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl) ||
-        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl);
+    if (/^https:\/\/cellphone-signaling-server\.onrender\.com\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl))
+    {
+        return true;
+    }
+    const isProdEnv = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
+    const allowLocalhost = !isProdEnv || process.env.ALLOW_LOCALHOST_URLS === 'true';
+    if (!allowLocalhost) { return false; }
+    return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/api\/file\/download\/enc_[a-f0-9]{32}$/.test(rawUrl);
 }
 
 // 受信チャットパケットの許可フィールド再構築・重複排除・WS即時中継・オフラインキュー保管・FCM通知
@@ -2398,6 +2446,7 @@ const {
     runLogoutHooks,
     markTokenRefreshed,
     isTokenAlreadyRefreshed,
+    extractTokenJti,
     isTokenRevoked,
     createStatelessSessionToken,
     verifyAndRestoreStatelessToken,
@@ -2446,6 +2495,7 @@ function issueAndStoreSession(email, deviceUid, originCreatedAt = 0)
         email: cleanEmail,
         emailHash: sha256(cleanEmail),
         deviceUid,
+        jti: extractTokenJti(sessionToken),
         createdAt: effOrigin,
         expiresAt,
         lastExtendedAt: now
@@ -2961,7 +3011,15 @@ async function handleAuthRoutes(req, res, url)
                 return sendJson(res, 409, { success: false, error: 'この端末識別子は別アカウントに紐づいています' });
             }
 
-            if (devicePubKey)
+            const existingRec = phoneStore.get(email) || {};
+            const requireOtpKeyProof = (process.env.REQUIRE_OTP_KEY_PROOF || 'true').trim().toLowerCase() !== 'false';
+            const isUidSwitchWithoutKey = Boolean(existingRec.deviceUid && existingRec.deviceUid !== deviceUid && !devicePubKey);
+            if ((requireOtpKeyProof && !devicePubKey) || isUidSwitchWithoutKey)
+            {
+                return sendJson(res, 400, { success: false, error: '端末公開鍵(devicePubKey)と鍵所持証明が必要です' });
+            }
+
+            if (devicePubKey || requireOtpKeyProof)
             {
                 const keyProof = verifyOtpKeyOwnershipProof(email, deviceUid, inputCode, body);
                 if (!keyProof.ok)
@@ -2978,7 +3036,6 @@ async function handleAuthRoutes(req, res, url)
 
             if (devicePubKey)
             {
-                const existingRec = phoneStore.get(email) || {};
                 const cleanExisting = (existingRec.devicePubKey || '').trim().replace(/\s+/g, '');
                 if (cleanExisting && cleanExisting !== devicePubKey.replace(/\s+/g, ''))
                 {
@@ -3862,8 +3919,9 @@ async function handleChatChunkPost(req, res)
         const ids = resolveChatChunkRecordIds(auth.email, chunkId);
         if (isV4Cipher(encryptedPayload) || (indexPayload && isV4Cipher(indexPayload)))
         {
-            const curIndex = isVaultV5Purged(auth.email) ? null : await readChunkRecord(ids.indexId);
-            if (isVaultV5Purged(auth.email) || isV5Cipher(curIndex))
+            const v5AccountActive = await isAccountVaultV5Active(auth.email);
+            const curIndex = (isVaultV5Purged(auth.email) || v5AccountActive) ? null : await readChunkRecord(ids.indexId);
+            if (isVaultV5Purged(auth.email) || v5AccountActive || isV5Cipher(curIndex))
             {
                 sendJson(res, 409, { success: false, error: 'V5移行済みアカウントへV4チャンクを書き込むことはできません' });
                 return;
@@ -4392,7 +4450,7 @@ function isProfileReadRateLimited(uid, maxPerMinute)
     return rec.count > maxPerMinute;
 }
 
-function verifyProfileUpdateSignatureOnServer(token, userId, name, avatarHash, timestamp, signature, signatureV2, requireV2 = false)
+function verifyProfileUpdateSignatureOnServer(token, userId, name, avatarHash, timestamp, signature, signatureV2, requireV2 = false, appVersion = '', signatureV3 = '', requireV3 = false)
 {
     const sess = resolveActiveSession(token);
     const sessEmail = (sess?.email || '').trim().toLowerCase();
@@ -4402,9 +4460,17 @@ function verifyProfileUpdateSignatureOnServer(token, userId, name, avatarHash, t
     {
         return false;
     }
+    const nameDigest = name ? sha256Raw(name) : '';
+    if (signatureV3)
+    {
+        return verifyEcdsaSignature(regPub, `PROFILE_SIG_V3:${userId}:${nameDigest}:${avatarHash}:${appVersion}:${timestamp}`, signatureV3);
+    }
+    if (requireV3)
+    {
+        return false;
+    }
     if (signatureV2)
     {
-        const nameDigest = name ? sha256Raw(name) : '';
         return verifyEcdsaSignature(regPub, `PROFILE_SIG_V2:${userId}:${nameDigest}:${avatarHash}:${timestamp}`, signatureV2);
     }
     if (requireV2)
@@ -4418,7 +4484,7 @@ function verifyProfileUpdateSignatureOnServer(token, userId, name, avatarHash, t
     return false;
 }
 
-function toPublicProfilePayload(prof, unchanged = null)
+function toPublicProfilePayload(prof, unchanged = null, requesterUid = '')
 {
     const base = {
         userId: prof.userId,
@@ -4429,9 +4495,30 @@ function toPublicProfilePayload(prof, unchanged = null)
         signature: prof.signature
     };
     if (prof.signatureV2) { base.signatureV2 = prof.signatureV2; }
+    if (prof.signatureV3) { base.signatureV3 = prof.signatureV3; }
     if (prof.appVersion) { base.appVersion = prof.appVersion; }
+    if (requesterUid && prof.sealedPayloads && Object.hasOwn(prof.sealedPayloads, requesterUid))
+    {
+        base.sealedPayload = unchanged ? null : prof.sealedPayloads[requesterUid];
+    }
     if (unchanged !== null) { base.unchanged = unchanged; }
     return base;
+}
+
+// ACLマップ上限超過時に古いエントリおよび対応する暗号化実ファイルを同期削除 (VULN-45)
+function evictOldAttachmentAcls(maxEntries = 2000)
+{
+    while (attachmentAclStore.size >= maxEntries)
+    {
+        const oldestKey = attachmentAclStore.keys().next().value;
+        if (!oldestKey) { break; }
+        attachmentAclStore.delete(oldestKey);
+        if (/^enc_[a-f0-9]{32}$/.test(oldestKey))
+        {
+            const fp = path.join(UPLOAD_DIR, `${oldestKey}.bin`);
+            try { if (fs.existsSync(fp)) { fs.unlinkSync(fp); } } catch (e) {}
+        }
+    }
 }
 
 function tryReserveUploadQuota(uploaderUid, contentLength = 0)
@@ -4809,7 +4896,7 @@ async function handleChatAndFileRoutes(req, res, url)
             {
                 releaseQuotaOnce();
                 if (isAborted || res.headersSent) { return; }
-                enforceMapSizeCap(attachmentAclStore, 2000);
+                evictOldAttachmentAcls(2000);
                 attachmentAclStore.set(fileId, {
                     uploaderUid,
                     targetUid,
@@ -4819,7 +4906,10 @@ async function handleChatAndFileRoutes(req, res, url)
                 saveAttachmentAcls();
 
                 const rawHost = (req.headers['host'] || '').trim().toLowerCase();
-                const isTrustedHost = /^(cellphone-signaling-server\.onrender\.com|(localhost|127\.0\.0\.1)(:\d{1,5})?)$/.test(rawHost);
+                const isProdEnv = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
+                const allowLocalhost = !isProdEnv || process.env.ALLOW_LOCALHOST_URLS === 'true';
+                const isTrustedHost = /^cellphone-signaling-server\.onrender\.com$/.test(rawHost) ||
+                    (allowLocalhost && /^(localhost|127\.0\.0\.1)(:\d{1,5})?$/.test(rawHost));
                 const safeHost = isTrustedHost ? rawHost : 'cellphone-signaling-server.onrender.com';
                 const rawProto = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
                 const protocol = (rawProto === 'https' || rawProto === 'http') ? rawProto : 'https';
@@ -5106,7 +5196,7 @@ async function handleChatAndFileRoutes(req, res, url)
             {
                 return sendJson(res, 401, { success: false, error: '認証セッションが無効です' });
             }
-            const body = await parseJsonBody(req, 640 * 1024);
+            const body = await parseJsonBody(req, 2 * 1024 * 1024);
             const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
             const name = typeof body.name === 'string' ? body.name.trim().slice(0, 512) : '';
             const avatarEnc = typeof body.avatarEnc === 'string' ? body.avatarEnc.trim() : '';
@@ -5117,6 +5207,25 @@ async function handleChatAndFileRoutes(req, res, url)
             const timestamp = Number(body.timestamp);
             const signature = typeof body.signature === 'string' ? body.signature.trim().slice(0, 512) : '';
             const signatureV2 = typeof body.signatureV2 === 'string' ? body.signatureV2.trim().slice(0, 512) : '';
+            const signatureV3 = typeof body.signatureV3 === 'string' ? body.signatureV3.trim().slice(0, 512) : '';
+            const clearPublicFields = body.clearPublicFields === true;
+            const rawSealed = (body.sealedPayloads && typeof body.sealedPayloads === 'object' && !Array.isArray(body.sealedPayloads))
+                ? body.sealedPayloads
+                : null;
+            const sealedPayloads = {};
+            if (rawSealed)
+            {
+                const entries = Object.entries(rawSealed).slice(0, 24);
+                for (const [k, v] of entries)
+                {
+                    const targetUid = typeof k === 'string' ? k.trim() : '';
+                    if (!isValidUidFormat(targetUid) || typeof v !== 'string') { continue; }
+                    const val = v.trim();
+                    if (!val.startsWith('ENC_PF3:') || val.length > 600 * 1024) { continue; }
+                    sealedPayloads[targetUid] = val;
+                }
+            }
+            const hasSealedPayloads = Object.keys(sealedPayloads).length > 0;
 
             if (!userId || !isValidSession(token, userId))
             {
@@ -5141,7 +5250,7 @@ async function handleChatAndFileRoutes(req, res, url)
             {
                 return sendJson(res, 400, { success: false, error: 'アバターハッシュが未指定です' });
             }
-            if (!name && !avatarEnc && !avatarHash && !appVersion)
+            if (!name && !avatarEnc && !avatarHash && !appVersion && !hasSealedPayloads)
             {
                 return sendJson(res, 400, { success: false, error: '更新データがありません' });
             }
@@ -5150,10 +5259,12 @@ async function handleChatAndFileRoutes(req, res, url)
                 return sendJson(res, 413, { success: false, error: 'アバターデータサイズが上限(512KB)を超えています' });
             }
             const existing = prevProfile || {};
-            const nextName = name || existing.name || '';
+            const nextName = clearPublicFields ? name : (name || existing.name || '');
             const nextAvatarHash = avatarHash || existing.avatarHash || '';
+            const nextAppVersion = appVersion || existing.appVersion || '';
             const requireV2 = Boolean(prevProfile && prevProfile.signatureV2);
-            if (!verifyProfileUpdateSignatureOnServer(token, userId, nextName, nextAvatarHash, timestamp, signature, signatureV2, requireV2))
+            const requireV3 = Boolean(prevProfile && prevProfile.signatureV3);
+            if (!verifyProfileUpdateSignatureOnServer(token, userId, nextName, nextAvatarHash, timestamp, signature, signatureV2, requireV2, nextAppVersion, signatureV3, requireV3))
             {
                 console.warn(`[Security Block] プロフィール更新のECDSA署名不正または欠落を遮断: uid=${userId}`);
                 return sendJson(res, 401, { success: false, error: 'プロフィール電子署名が不正または未付与です' });
@@ -5162,12 +5273,14 @@ async function handleChatAndFileRoutes(req, res, url)
             const profileData = {
                 userId,
                 name: nextName,
-                avatarEnc: avatarEnc ? avatarEnc : (existing.avatarEnc || ''),
+                avatarEnc: clearPublicFields ? avatarEnc : (avatarEnc ? avatarEnc : (existing.avatarEnc || '')),
                 avatarHash: nextAvatarHash,
-                appVersion: appVersion || existing.appVersion || '',
+                appVersion: nextAppVersion,
                 timestamp,
                 signature: signature || existing.signature || '',
-                signatureV2: signatureV2 || (name || avatarEnc ? '' : (existing.signatureV2 || ''))
+                signatureV2: signatureV2 || (name || avatarEnc ? '' : (existing.signatureV2 || '')),
+                signatureV3: signatureV3 || existing.signatureV3 || '',
+                sealedPayloads: hasSealedPayloads ? sealedPayloads : (existing.sealedPayloads || {})
             };
 
             profileStore.set(userId, profileData);
@@ -5223,7 +5336,7 @@ async function handleChatAndFileRoutes(req, res, url)
                 const rawClientHash = Object.hasOwn(knownHashes, cleanUid) ? knownHashes[cleanUid] : '';
                 const clientHash = (typeof rawClientHash === 'string' && rawClientHash.length <= 128) ? rawClientHash : '';
                 const isUnchanged = Boolean(clientHash && prof.avatarHash && clientHash === prof.avatarHash);
-                result[cleanUid] = toPublicProfilePayload(prof, isUnchanged);
+                result[cleanUid] = toPublicProfilePayload(prof, isUnchanged, requesterUid);
             }
 
             return sendJson(res, 200, { success: true, profiles: result });
@@ -5267,7 +5380,7 @@ async function handleChatAndFileRoutes(req, res, url)
 
             return sendJson(res, 200, {
                 success: true,
-                profile: toPublicProfilePayload(prof)
+                profile: toPublicProfilePayload(prof, null, requesterUid)
             });
         }
         catch (e)
@@ -5897,7 +6010,14 @@ function setupWebSocketServer(server)
                         const oldRoom = rooms.get(currentRoomId);
                         oldRoom.forEach((client) =>
                         {
-                            if (client.ws === ws || client.userId === userId) { oldRoom.delete(client); }
+                            if (client.ws === ws || client.userId === userId)
+                            {
+                                oldRoom.delete(client);
+                            }
+                            else if (client.ws && client.ws.readyState === WebSocket.OPEN)
+                            {
+                                try { client.ws.send(JSON.stringify({ type: 'left', peerId: userId })); } catch (e) {}
+                            }
                         });
                         if (oldRoom.size === 0) { rooms.delete(currentRoomId); }
                     }
