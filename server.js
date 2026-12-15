@@ -1,4 +1,4 @@
-// 変更日時：2026年12月14日 12時02分
+// 変更日時：2026年12月15日 15時08分
 // ============================================================================
 // GitHub (https://github.com/ketoshisub2016-web/cellphone-signaling-server/edit/main/server.js)
 // 単一ファイル貼り付け用バンドル (server/server_single_for_github.js)
@@ -2937,13 +2937,22 @@ async function handleAuthRoutes(req, res, url)
                             : '端末鍵の登録・更新には有効なセッションまたはOTP承認が必要です'
                     });
                 }
-                console.log(`[Device Key Auth] ${hasGoogleProof ? '初回Google IDToken' : '有効Session'}により端末公開鍵を安全に登録・更新: ${maskEmail(email)} (UID: ${deviceUid})`);
-                phoneStore.set(email, { ...(registeredRec || {}), deviceUid, devicePubKey, linkedAt: Date.now() });
-                savePhoneStore();
+                if (!existingCleanPub)
+                {
+                    console.log(`[Device Key Auth] ${hasGoogleProof ? '初回Google IDToken' : '有効Session'}により端末公開鍵を安全に登録: ${maskEmail(email)} (UID: ${deviceUid})`);
+                    phoneStore.set(email, { ...(registeredRec || {}), deviceUid, devicePubKey, linkedAt: Date.now() });
+                    savePhoneStore();
+                }
+                else
+                {
+                    // VULN-31是正: 登録済み公開鍵がある場合のsessionToken単独による恒久上書きを禁止（稼働中端末の強制ログアウト防止のためセッション維持応答のみ返す）
+                    console.warn(`[Device Key Auth] 既存公開鍵保護のためsessionToken単独での鍵上書きをスキップ: ${maskEmail(email)} (UID: ${deviceUid})`);
+                }
             }
 
             recordAuthNonce(nonce);
             const { sessionToken, expiresAt } = issueAndStoreSession(email, deviceUid);
+            const keyUpdateSkipped = Boolean(!isExactMatch && existingCleanPub);
 
             console.log(`[Device Key Auth Success] 端末暗号鍵による自己完結ログイン成功: ${maskEmail(email)} (UID: ${deviceUid})`);
             return sendJson(res, 200, {
@@ -2951,6 +2960,7 @@ async function handleAuthRoutes(req, res, url)
                 sessionToken,
                 email,
                 expiresAt,
+                keyUpdateSkipped,
                 vaultVersionSupported: 4,
                 message: '端末の暗号鍵で本人確認が完了しました'
             });
@@ -3122,14 +3132,26 @@ async function handleAuthRoutes(req, res, url)
             }
 
             recordAuthNonce(nonce);
-            phoneStore.set(email, { ...(registeredRec || {}), deviceUid, devicePubKey, linkedAt: Date.now() });
-            savePhoneStore();
+            const keyUpdateSkipped = Boolean(existingCleanPub && !isExactMatch);
+            if (!keyUpdateSkipped)
+            {
+                phoneStore.set(email, { ...(registeredRec || {}), deviceUid, devicePubKey, linkedAt: Date.now() });
+                savePhoneStore();
+                console.log(`[Device Link Success] 端末とGoogleアカウントを正常に紐づけました: ${maskEmail(email)} (UID: ${deviceUid})`);
+            }
+            else
+            {
+                // VULN-31是正: 登録済み公開鍵がある場合のsessionToken単独での恒久上書きを防止（OTP承認時のみ更新）
+                console.warn(`[Device Link] 既存公開鍵保護のためsessionToken単独での鍵上書きをスキップ: ${maskEmail(email)} (UID: ${deviceUid})`);
+            }
 
-            console.log(`[Device Link Success] 端末とGoogleアカウントを正常に紐づけました: ${maskEmail(email)} (UID: ${deviceUid})`);
             return sendJson(res, 200, {
                 success: true,
+                keyUpdateSkipped,
                 vaultVersionSupported: 4,
-                message: '端末とGoogleアカウントを正常に紐づけました。次回からワンタップで即時ログインできます。'
+                message: keyUpdateSkipped
+                    ? '現在のセッションを確認しました（端末鍵の変更にはOTP承認が必要です）'
+                    : '端末とGoogleアカウントを正常に紐づけました。次回からワンタップで即時ログインできます。'
             });
         }
         catch (e)
